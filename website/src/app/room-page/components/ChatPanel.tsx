@@ -178,8 +178,15 @@ export default function ChatPanel() {
   const insertAtCaret = useCallback(
     (text: string) => {
       const el = inputRef.current;
-      const caret = el?.selectionStart ?? input.length;
-      const next = `${input.slice(0, caret)}${text}${input.slice(caret)}`.slice(
+      // Read the value off the element, not out of `input`. The emoji panel now
+      // stays open across picks, and the picker holds the click handler it was
+      // mounted with, so the `input` captured in that closure is whatever the
+      // field held when the panel opened. Inserting into it replaced the emoji
+      // you had just picked instead of appending to it; the DOM value is always
+      // the current one.
+      const current = el?.value ?? '';
+      const caret = el?.selectionStart ?? current.length;
+      const next = `${current.slice(0, caret)}${text}${current.slice(caret)}`.slice(
         0,
         MAX_MESSAGE_LENGTH
       );
@@ -191,7 +198,7 @@ export default function ChatPanel() {
         refreshMention(next, nextCaret);
       });
     },
-    [input, refreshMention]
+    [refreshMention]
   );
 
   const chooseMention = useCallback(
@@ -456,7 +463,12 @@ export default function ChatPanel() {
             >
               <AtSign size={14} />
             </button>
-            <EmojiPickerButton onEmojiSelect={(emoji) => insertAtCaret(emoji)} />
+            {/* Stays open across picks: a message often wants a run of emoji,
+                and reopening the panel for each one is the slow way to type. */}
+            <EmojiPickerButton
+              onEmojiSelect={(emoji) => insertAtCaret(emoji)}
+              closeOnSelect={false}
+            />
             <button
               onClick={handleSend}
               disabled={!input.trim()}

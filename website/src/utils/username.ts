@@ -1,6 +1,6 @@
 /**
  * Generates temporary session usernames.
- * Usernames only exist during the session — no persistence.
+ * Usernames only exist during the session - no persistence.
  */
 
 const ADJECTIVES = [

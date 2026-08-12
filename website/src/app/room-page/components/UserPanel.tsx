@@ -13,8 +13,8 @@ const CONFIRM_TIMEOUT_MS = 4000;
 export default function UsersPanel() {
   const { users, amHost, hostId, transferHost } = useRoom();
 
-  // Handing over the host role can't be undone by the person giving it away —
-  // the new host has to hand it back — so the button arms before it fires.
+  // Handing over the host role can't be undone by the person giving it away -
+  // the new host has to hand it back - so the button arms before it fires.
   const [pendingId, setPendingId] = useState<string | null>(null);
   useEffect(() => {
     if (!pendingId) return;

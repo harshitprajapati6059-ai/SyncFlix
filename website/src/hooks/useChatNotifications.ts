@@ -17,13 +17,10 @@
  */
 
 import { useEffect, useRef, useState } from 'react';
-import { toast } from 'sonner';
 import { useRoom } from '@/context/RoomContext';
 import { mentionsUser } from '@/utils/mentions';
 import { showChatNotification } from '@/services/notifications';
-
-/** One toast id for all of chat, so a burst replaces itself instead of stacking. */
-const CHAT_TOAST_ID = 'syncflix-chat-incoming';
+import { showChatToast } from '@/components/ChatToast';
 
 /** How much of a message a toast or notification shows. */
 const PREVIEW_LENGTH = 90;
@@ -57,6 +54,8 @@ export function useChatNotifications({ chatOpen, onOpenChat }: Options): ChatNot
   // How far down the message list we've already made a decision. Not state:
   // advancing it must not itself schedule a render.
   const processedRef = useRef(0);
+  /** unreadCount, readable synchronously. Kept in step with the state below. */
+  const unreadRef = useRef(0);
   const onOpenChatRef = useRef(onOpenChat);
   onOpenChatRef.current = onOpenChat;
 
@@ -88,7 +87,10 @@ export function useChatNotifications({ chatOpen, onOpenChat }: Options): ChatNot
     if (incoming.length === 0) return;
 
     const mentioned = incoming.filter((msg) => mentionsUser(msg.mentions, myId));
-    setUnreadCount((count) => count + incoming.length);
+    // Mirrored in a ref as well as state: the toast needs the new total in this
+    // same pass, and the state value here is the one from the last render.
+    unreadRef.current += incoming.length;
+    setUnreadCount(unreadRef.current);
     if (mentioned.length > 0) setUnreadMentions((count) => count + mentioned.length);
 
     // A ping outranks whatever else came in alongside it.
@@ -104,13 +106,13 @@ export function useChatNotifications({ chatOpen, onOpenChat }: Options): ChatNot
       return;
     }
 
-    toast(isMention ? `${latest.username} mentioned you` : latest.username, {
-      id: CHAT_TOAST_ID,
-      description: body,
-      duration: isMention ? 8000 : 4500,
-      action: { label: 'Open chat', onClick: () => onOpenChatRef.current() },
-      // Pings get picked out, so a mention isn't lost in a run of ordinary chat.
-      style: isMention ? { border: '1px solid var(--status-warning)' } : undefined,
+    showChatToast({
+      username: latest.username,
+      body,
+      isMention,
+      // Everything still unread behind the one being shown.
+      extraCount: Math.max(0, unreadRef.current - 1),
+      onOpen: () => onOpenChatRef.current(),
     });
   }, [chatMessages, chatVisible, tabVisible, myId]);
 
@@ -120,6 +122,7 @@ export function useChatNotifications({ chatOpen, onOpenChat }: Options): ChatNot
   useEffect(() => {
     if (!chatVisible) return;
     processedRef.current = chatMessages.length;
+    unreadRef.current = 0;
     setUnreadCount(0);
     setUnreadMentions(0);
   }, [chatVisible, chatMessages.length]);

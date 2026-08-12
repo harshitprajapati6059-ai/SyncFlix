@@ -49,10 +49,10 @@ export interface PlaybackState {
   playing: boolean;
   status: PlaybackStatus;
   currentTime: number; // seconds
-  /** Total length in seconds. 0 when unknown — the extension doesn't report it. */
+  /** Total length in seconds. 0 when unknown - the extension doesn't report it. */
   duration: number;
   playbackRate: number; // 1.0 = normal
-  platform: string | null; // "YouTube" | "Netflix" | "Prime Video" | null — provided by extension
+  platform: string | null; // "YouTube" | "Netflix" | "Prime Video" | null - provided by extension
   lastUpdated: string; // ISO timestamp
   updatedBy: string; // userId
 }
@@ -79,6 +79,17 @@ export interface ExtensionState {
   /** Identity of the video open in this machine's player tab (from the extension). */
   videoId: string | null;
   videoUrl: string | null;
+
+  // ─── Docked sidebar ───────────────────────────────────────────────────────
+  /** True when a streaming tab is open and able to host the sidebar. */
+  sidebarAvailable: boolean;
+  /**
+   * True while the room is being held by the sidebar docked into a streaming
+   * tab. The room tab stands down when it sees this: the sidebar joins as a
+   * full participant, so two live surfaces would put one person in the call
+   * twice. The sidebar itself ignores it - see `isCompanionSurface`.
+   */
+  sidebarActive: boolean;
 }
 
 /** The video the room host is currently watching, as learned from their events. */
@@ -94,8 +105,8 @@ export interface HostVideo {
  * Used on phones and tablets, which cannot install the extension at all, and as
  * a fallback on desktop when it isn't installed.
  *
- * When `active`, this player — not the extension and not the dead-reckoning
- * ticker — owns the local playback clock.
+ * When `active`, this player - not the extension and not the dead-reckoning
+ * ticker - owns the local playback clock.
  */
 export interface InPagePlayerState {
   /** True once a real YouTube player is mounted and holding a video. */
@@ -289,7 +300,7 @@ export interface HostTransferPayload {
 }
 
 /**
- * A targeted WebRTC signaling message — every peer ignores signals not addressed
+ * A targeted WebRTC signaling message - every peer ignores signals not addressed
  * to it. `to: '*'` addresses everyone in the room (used by the presence-independent
  * `hello`/`bye` announcements, which would otherwise cost one message per peer).
  *
@@ -297,8 +308,8 @@ export interface HostTransferPayload {
  *   offer/answer → SDP exchange
  *   ice          → a *batch* of ICE candidates (see webrtc.ts: candidates are
  *                  coalesced to stay under the Realtime per-client event rate limit)
- *   hello        → "I'm in the call" — lets peers pair up without waiting on presence
- *   bye          → "I left the call" — tears the connection down immediately
+ *   hello        → "I'm in the call" - lets peers pair up without waiting on presence
+ *   bye          → "I left the call" - tears the connection down immediately
  *   reset        → "drop our connection and rebuild it at generation `gen`"
  */
 export interface WebrtcSignalPayload {
@@ -320,11 +331,22 @@ export type PeerConnectionStatus = 'connecting' | 'connected' | 'failed' | 'clos
 /**
  * Why we have no camera/mic. These need telling apart because only one of them
  * is the user's to fix: `denied` is a browser permission prompt, whereas
- * `insecure` is the page being served over plain http — which is what a phone
+ * `insecure` is the page being served over plain http - which is what a phone
  * gets when it opens a dev server by LAN IP, and no amount of tapping "allow"
  * will help. `unavailable` covers a device with no working capture hardware.
  */
 export type CallMediaError = 'denied' | 'insecure' | 'unavailable';
+
+/**
+ * Why this browser cannot capture a screen.
+ *
+ * `insecure` is the page being served over plain http, where the whole
+ * mediaDevices API is absent - a desktop browser that is perfectly capable of
+ * sharing a screen, told it can't, which is the confusing one. `unsupported` is
+ * the genuine platform limit: no mobile browser implements getDisplayMedia at
+ * all, on either Android or iOS, so there is nothing to enable.
+ */
+export type ScreenShareBlocker = 'insecure' | 'unsupported';
 
 /** One emoji someone threw at the call, as it goes over the wire. */
 export interface CallReactionPayload {
@@ -332,7 +354,7 @@ export interface CallReactionPayload {
 }
 
 /**
- * A reaction in flight on this client. Deliberately not persisted anywhere —
+ * A reaction in flight on this client. Deliberately not persisted anywhere -
  * it exists only for the few seconds it spends floating up the tiles, so each
  * client mints its own id rather than the sender naming it.
  */
@@ -341,7 +363,7 @@ export interface CallReaction {
   userId: string;
   username: string;
   emoji: string;
-  /** Horizontal start, 0–100, so simultaneous reactions don't stack in a line. */
+  /** Horizontal start, 0-100, so simultaneous reactions don't stack in a line. */
   offset: number;
 }
 
@@ -352,12 +374,35 @@ export interface VideoCallState {
   micOn: boolean;
   /** null = not yet requested, false = user denied it. */
   hasMediaPermission: boolean | null;
-  /** Set when we're in the call without local media — see CallMediaError. */
+  /** Set when we're in the call without local media - see CallMediaError. */
   mediaError: CallMediaError | null;
   /** True while we're sending our screen in place of our camera. */
   screenSharing: boolean;
-  /** False where getDisplayMedia doesn't exist — every current mobile browser. */
+  /** False where getDisplayMedia doesn't exist - every current mobile browser. */
   canScreenShare: boolean;
+  /** Why not, when it can't - the two reasons need different advice. */
+  screenShareBlocked: ScreenShareBlocker | null;
+  /** True only where the device actually has more than one camera to switch to. */
+  canSwitchCamera: boolean;
+  /**
+   * Which way the camera being captured from points, as the track reports it.
+   *
+   * The self-view mirrors a front camera, because that is how you expect to see
+   * yourself move, and must not mirror a back one - pointed at the world, a
+   * mirrored preview reverses every sign and every face in the room. Desktop
+   * webcams report no facing and stay 'user'.
+   */
+  cameraFacing: 'user' | 'environment';
+  /**
+   * Bumped every time the outgoing video track is replaced - switching camera,
+   * starting a share, recovering after the phone was locked.
+   *
+   * The local MediaStream is mutated in place, so its identity says nothing
+   * about what is in it, and a <video> pointed at a stream whose track has been
+   * swapped underneath it keeps showing the last frame of the old one. This is
+   * what tells a preview to re-attach.
+   */
+  mediaEpoch: number;
   peers: Record<string, PeerConnectionStatus>;
 }
 

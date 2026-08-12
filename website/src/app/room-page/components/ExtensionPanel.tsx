@@ -30,7 +30,7 @@ export default function ExtensionPanel() {
     },
   };
 
-  // On a phone or tablet the extension is not missing — it's impossible. iOS
+  // On a phone or tablet the extension is not missing - it's impossible. iOS
   // only permits Safari extensions shipped inside a native App Store app, and
   // Chrome on Android supports none at all. Showing a red "not detected" error
   // there blames the user for a platform limit and points them at an install

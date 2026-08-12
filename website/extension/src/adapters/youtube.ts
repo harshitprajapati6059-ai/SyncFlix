@@ -35,7 +35,7 @@ export const youtubeAdapter: PlatformAdapter = {
     const videoId = parseVideoId(window.location);
     return {
       videoId,
-      // Canonical watch URL — shorts/embed ids play fine on the watch page.
+      // Canonical watch URL - shorts/embed ids play fine on the watch page.
       videoUrl: videoId ? `https://www.youtube.com/watch?v=${videoId}` : null,
     };
   },

@@ -35,7 +35,7 @@ export default function HomepageContent() {
       toast.success(`Room ${room.code} created`);
       router.push(`/room-page?code=${room.code}&role=host`);
     } catch {
-      toast.error('Failed to create room — please try again');
+      toast.error('Failed to create room - please try again');
       setIsCreating(false);
     }
   };

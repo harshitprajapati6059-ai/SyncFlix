@@ -9,7 +9,7 @@ interface CopyButtonProps {
   label?: string;
   size?: number;
   className?: string;
-  /** Swapped in for the default copy glyph — e.g. a link icon for invite URLs. */
+  /** Swapped in for the default copy glyph - e.g. a link icon for invite URLs. */
   icon?: LucideIcon;
   /** Optional inline text. Callers own its responsive visibility. */
   children?: React.ReactNode;
@@ -39,7 +39,7 @@ export default function CopyButton({
       window.clearTimeout(resetTimer.current);
       resetTimer.current = window.setTimeout(() => setCopied(false), 2000);
     } catch {
-      toast.error('Failed to copy — please copy manually');
+      toast.error('Failed to copy - please copy manually');
     }
   };
 

@@ -6,7 +6,7 @@ import { useRoom } from '@/context/RoomContext';
 import { loadYouTubeApi, parseYouTubeId, youTubeWatchUrl, type YTPlayer } from '@/services/youtube';
 
 /**
- * In-page YouTube player — the extension-free playback path.
+ * In-page YouTube player - the extension-free playback path.
  *
  * The extension drives a real youtube.com tab from the outside; this embeds a
  * player we own directly in the room. It exists because no mobile browser can
@@ -39,7 +39,7 @@ const ECHO_TTL_MS = 3000;
 const SEEK_EPSILON = 1.5;
 /**
  * Ignore seek detection entirely when the gap between ticks is this many times
- * the nominal cadence. Background tabs have their timers throttled hard — on a
+ * the nominal cadence. Background tabs have their timers throttled hard - on a
  * phone, switching apps for a minute would otherwise look like a 60-second jump
  * and broadcast a SEEK that drags the whole room back.
  */
@@ -59,7 +59,7 @@ type EchoKind = 'play' | 'pause' | 'seek';
  * two can't be told apart and the message covers both. Major-label music (the
  * usual suspect for embed blocks) generally does embed fine.
  *
- * 153 is undocumented and means the origin check failed — it fires when the
+ * 153 is undocumented and means the origin check failed - it fires when the
  * `origin` playerVar is missing or disagrees with the embedding page, and is
  * also what an ad/privacy blocker intercepting the embed tends to surface.
  */
@@ -111,7 +111,7 @@ export default function InPagePlayer() {
   // ─── Echo suppression ──────────────────────────────────────────────────────
   // Every programmatic call registers an expectation; the state change it causes
   // consumes that expectation instead of being rebroadcast as a user action.
-  // Expirations are queued per kind rather than held one-deep — two seeks can be
+  // Expirations are queued per kind rather than held one-deep - two seeks can be
   // in flight at once (a PLAY that also corrects position, say), and collapsing
   // them into a single slot leaks the second one back onto the wire.
   const echo = useRef<Map<EchoKind, number[]>>(new Map());
@@ -178,7 +178,7 @@ export default function InPagePlayer() {
             enablejsapi: 1,
             // Required by YouTube whenever enablejsapi is set: it verifies the
             // embedding page against this. Omitting it makes the embed fail
-            // with the undocumented error 153 on some origins and profiles —
+            // with the undocumented error 153 on some origins and profiles -
             // intermittent enough to look like "this one video is broken".
             origin: window.location.origin,
           },
@@ -244,7 +244,7 @@ export default function InPagePlayer() {
   // ─── Live position sampler ─────────────────────────────────────────────────
   // The host's heartbeat reads this instead of the once-a-second React state, so
   // the position it broadcasts is sampled at send time. Going through state
-  // added up to a full tick of staleness to every heartbeat — a systematic bias
+  // added up to a full tick of staleness to every heartbeat - a systematic bias
   // of the same order as CORRECT_THRESHOLD, which had viewers being seeked
   // backwards on a loop.
   useEffect(() => {
@@ -281,7 +281,7 @@ export default function InPagePlayer() {
 
       // The IFrame API has no seek event, so infer one: compare where playback
       // actually is against where normal playback would have put it. Only the
-      // host publishes inferred seeks — the inference is not reliable enough to
+      // host publishes inferred seeks - the inference is not reliable enough to
       // let an arbitrary viewer move the whole room, and a viewer that is behind
       // is already being corrected by the heartbeat.
       const prev = lastTick.current;
@@ -334,7 +334,7 @@ export default function InPagePlayer() {
           const still = playerRef.current;
           if (!still) return;
           try {
-            // BUFFERING counts as success — on a phone it's the normal state a
+            // BUFFERING counts as success - on a phone it's the normal state a
             // second in, and flagging it would throw a "tap to play" overlay
             // over a video that is about to start on its own.
             const state = still.getPlayerState();
@@ -437,7 +437,7 @@ export default function InPagePlayer() {
 
   if (!videoId) {
     return (
-      <div className="px-4 sm:px-5 pt-2 shrink-0">
+      <div className="px-4 sm:px-5 pt-2">
         <div className="rounded-xl border border-border bg-card p-4">
           {amHost ? (
             <>

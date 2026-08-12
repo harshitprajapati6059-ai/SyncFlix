@@ -169,23 +169,37 @@
         background: var(--line);
       }
 
-      /* ── Open video ──────────────────────────────────── */
-      #openVideoRow {
+      /* ── Actions ─────────────────────────────────────── */
+      #openVideoRow,
+      #sidebarRow {
         margin-block-end: 8px;
       }
       .open-btn {
         display: block;
+        inline-size: 100%;
         text-align: center;
         font-size: 11.5px;
         font-weight: 600;
+        font-family: inherit;
         color: var(--bg);
         background: linear-gradient(100deg, var(--primary), var(--accent));
+        border: 0;
         border-radius: 10px;
         padding: 8px 12px;
         text-decoration: none;
+        cursor: pointer;
       }
       .open-btn:hover {
         filter: brightness(1.08);
+      }
+      /* The secondary action, so the sidebar reads as the primary one. */
+      .open-btn.ghost {
+        background: var(--surface);
+        border: 1px solid var(--line);
+        color: var(--text);
+      }
+      .open-btn.ghost:hover {
+        border-color: var(--primary);
       }
 
       .foot {
@@ -215,31 +229,35 @@
         </svg>
         <span class="wordmark">SyncFlix</span>
       </div>
-      <span class="chip">v<span id="version">—</span></span>
+      <span class="chip">v<span id="version">-</span></span>
     </header>
 
     <section class="status-card anim" id="statusCard">
       <span class="dot"></span>
       <div>
         <div class="status-label" id="status">…</div>
-        <div class="status-sub">Platform&ensp;·&ensp;<span id="platform">—</span></div>
+        <div class="status-sub">Platform&ensp;·&ensp;<span id="platform">-</span></div>
       </div>
     </section>
 
     <section class="chain anim">
       <div class="node">
         <span class="node-label">Room tab</span>
-        <span class="node-value" id="roomTabs">—</span>
+        <span class="node-value" id="roomTabs">-</span>
       </div>
       <div class="link-line"></div>
       <div class="node">
         <span class="node-label">Video tab</span>
-        <span class="node-value" id="playerTabs">—</span>
+        <span class="node-value" id="playerTabs">-</span>
       </div>
     </section>
 
+    <div class="anim" id="sidebarRow" style="display: none">
+      <button class="open-btn" id="openSidebar" type="button">Open sidebar on this video</button>
+    </div>
+
     <div class="anim" id="openVideoRow" style="display: none">
-      <a class="open-btn" id="openVideo" href="#">Open host’s video</a>
+      <a class="open-btn ghost" id="openVideo" href="#">Open host’s video</a>
     </div>
 
     <div class="foot anim">Controlled from your SyncFlix room</div>

@@ -7,8 +7,8 @@ export const metadata: Metadata = {
 };
 
 /**
- * Create/join screen — previously the homepage, now lives at /start.
- * Server component — no client state needed at this level.
+ * Create/join screen - previously the homepage, now lives at /start.
+ * Server component - no client state needed at this level.
  */
 export default function StartPage() {
   return <HomepageContent />;

@@ -7,10 +7,13 @@ import UsersPanel from './UserPanel';
 import EventLogPanel from './EventLogPanel';
 import ChatPanel from './ChatPanel';
 import ExtensionPanel from './ExtensionPanel';
+import WatchModePanel from './WatchModePanel';
 import InPagePlayer from './InPagePlayer';
 import VideoCallPanel from './VideoCallPanel';
+import { usePiP } from './VideoCallPiP';
 import { useRoom } from '@/context/RoomContext';
 import { useChatNotifications } from '@/hooks/useChatNotifications';
+import { useMediaQuery } from '@/hooks/useMediaQuery';
 
 type Tab = 'playback' | 'users' | 'chat' | 'events' | 'video';
 type RightTab = Exclude<Tab, 'playback'>;
@@ -30,6 +33,15 @@ export default function RoomLayout() {
   useEffect(() => {
     if (!videoCallState.inCall) setCallMaximized(false);
   }, [videoCallState.inCall]);
+
+  // A phone has nothing to maximise *from* - the video tab is already the whole
+  // screen, and the phone call surface has no way back out of a maximised state
+  // it can't enter in the first place. Dropped on the way down so a window
+  // dragged narrow doesn't strand the call in it.
+  const isPhoneWidth = useMediaQuery('(max-width: 767px)');
+  useEffect(() => {
+    if (isPhoneWidth) setCallMaximized(false);
+  }, [isPhoneWidth]);
 
   // Esc is the expected way out of anything that has taken over the screen.
   useEffect(() => {
@@ -53,6 +65,16 @@ export default function RoomLayout() {
   // On md+ the playback column is always visible, so the right panel
   // falls back to 'users' while the mobile-only 'playback' tab is active.
   const rightTab: RightTab = tab === 'playback' ? 'users' : tab;
+
+  // Only one panel is mounted at a time, so any tab but Video takes the call
+  // off screen. Telling the picture-in-picture layer that is what lets the call
+  // follow you into a floating window instead of vanishing until you come back
+  // - the call itself never stops either way.
+  const { setCallSurfaceVisible } = usePiP();
+  const callOnScreen = callMaximized || rightTab === 'video';
+  useEffect(() => {
+    setCallSurfaceVisible(callOnScreen);
+  }, [callOnScreen, setCallSurfaceVisible]);
 
   // The chat panel is mounted only while its tab is selected, on desktop too,
   // since the right column shows one panel at a time. So this single test is
@@ -126,7 +148,7 @@ export default function RoomLayout() {
 
   return (
     <div className="flex-1 flex flex-col md:flex-row min-h-0 overflow-hidden">
-      {/* Mobile tab bar — playback included as a tab below md */}
+      {/* Mobile tab bar - playback included as a tab below md */}
       <div className="flex md:hidden border-b border-border shrink-0">
         {mobileTabs.map((t) => (
           <button
@@ -140,49 +162,58 @@ export default function RoomLayout() {
         ))}
       </div>
 
-      {/* Left column — playback + extension */}
+      {/* Left column - playback + extension.
+          The cards above playback are fixed-height by nature (a 16:9 player
+          most of all), so they can outgrow the column on their own. The scroll
+          lives here, around all of them, rather than inside PlaybackPanel:
+          scrolling only the bottom card left everything the player pushed past
+          the fold unreachable. The extension status stays outside it, pinned. */}
       <div
         className={`${
           tab === 'playback' ? 'flex' : 'hidden'
         } md:flex flex-col flex-1 min-w-0 min-h-0 overflow-hidden md:border-r border-border`}
       >
-        {canWatchHere && (
-          <div className="px-4 sm:px-5 pt-4 shrink-0">
-            <button
-              type="button"
-              onClick={() => setWatchHereOpen((open) => !open)}
-              aria-expanded={watchHereOpen}
-              className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl border text-left transition-colors ${
-                watchHereOpen
-                  ? 'border-primary/40 bg-primary/5'
-                  : 'border-border bg-card hover:border-primary/40'
-              }`}
-            >
-              <MonitorPlay size={16} className="text-primary shrink-0" />
-              <span className="flex-1 min-w-0">
-                <span className="block text-sm font-semibold">Watch here</span>
-                <span className="block text-[11px] leading-snug text-muted-foreground">
-                  {watchHereOpen
-                    ? 'Playing inside this room. Close it to watch elsewhere.'
-                    : hostIsPlaying
-                      ? 'A video is playing in this room. Open the player to join in.'
-                      : 'Play a YouTube link right here, no extension needed.'}
+        <div className="flex-1 min-h-0 overflow-y-auto scrollbar-thin">
+          {canWatchHere && (
+            <div className="px-4 sm:px-5 pt-4">
+              <button
+                type="button"
+                onClick={() => setWatchHereOpen((open) => !open)}
+                aria-expanded={watchHereOpen}
+                className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl border text-left transition-colors ${
+                  watchHereOpen
+                    ? 'border-primary/40 bg-primary/5'
+                    : 'border-border bg-card hover:border-primary/40'
+                }`}
+              >
+                <MonitorPlay size={16} className="text-primary shrink-0" />
+                <span className="flex-1 min-w-0">
+                  <span className="block text-sm font-semibold">Watch here</span>
+                  <span className="block text-[11px] leading-snug text-muted-foreground">
+                    {watchHereOpen
+                      ? 'Playing inside this room. Close it to watch elsewhere.'
+                      : hostIsPlaying
+                        ? 'A video is playing in this room. Open the player to join in.'
+                        : 'Play a YouTube link right here, no extension needed.'}
+                  </span>
                 </span>
-              </span>
-              {!watchHereOpen && hostIsPlaying && (
-                <span className="h-2 w-2 rounded-full bg-primary shrink-0 animate-pulse" />
-              )}
-              {watchHereOpen ? (
-                <ChevronUp size={16} className="text-muted-foreground shrink-0" />
-              ) : (
-                <ChevronDown size={16} className="text-muted-foreground shrink-0" />
-              )}
-            </button>
-          </div>
-        )}
+                {!watchHereOpen && hostIsPlaying && (
+                  <span className="h-2 w-2 rounded-full bg-primary shrink-0 animate-pulse" />
+                )}
+                {watchHereOpen ? (
+                  <ChevronUp size={16} className="text-muted-foreground shrink-0" />
+                ) : (
+                  <ChevronDown size={16} className="text-muted-foreground shrink-0" />
+                )}
+              </button>
+            </div>
+          )}
 
-        {showInPagePlayer && <InPagePlayer />}
-        <PlaybackPanel />
+          <WatchModePanel />
+          {showInPagePlayer && <InPagePlayer />}
+          <PlaybackPanel />
+        </div>
+
         <ExtensionPanel />
       </div>
 

@@ -25,6 +25,7 @@ import LiquidEther from '@/components/LiquidEther/LiquidEther';
 import ScrollStack, { ScrollStackItem } from '@/components/ScrollStack/ScrollStack';
 import Globe from '@/components/Globe/Globe';
 import SpecularButton from '@/components/SpecularButton/SpecularButton';
+import { useIsTouchDevice } from '@/hooks/useMediaQuery';
 
 gsap.registerPlugin(useGSAP, ScrollTrigger, ScrollSmoother);
 
@@ -136,6 +137,7 @@ const STEPS = [
 export default function LandingContent() {
   const containerRef = useRef<HTMLDivElement>(null);
   const [menuOpen, setMenuOpen] = useState(false);
+  const isTouchDevice = useIsTouchDevice();
 
   useGSAP(
     (_context, contextSafe) => {
@@ -146,7 +148,7 @@ export default function LandingContent() {
       // which re-measures every trigger and visibly jumps the pinned sections.
       ScrollTrigger.config({ ignoreMobileResize: true });
 
-      // Buttery site-wide scrolling — the same ScrollSmoother gsap.com uses.
+      // Buttery site-wide scrolling - the same ScrollSmoother gsap.com uses.
       // ScrollTrigger reads the smoothed position automatically, so the
       // reveals and the ScrollStack pinning all run on one GSAP ticker.
       // Touch devices keep native scrolling (smoothTouch defaults off).
@@ -257,7 +259,7 @@ export default function LandingContent() {
         />
       </div>
 
-      {/* Nav — must sit outside #smooth-content: ScrollSmoother translates
+      {/* Nav - must sit outside #smooth-content: ScrollSmoother translates
           that element, and fixed/sticky positioning can't escape a transformed
           ancestor, so the header lives out here to stay pinned. */}
       <header className="fixed inset-x-0 top-0 z-50 border-b border-border/60 bg-background/70 backdrop-blur-md">
@@ -561,19 +563,32 @@ export default function LandingContent() {
                 It bridges your room to the video player on the page, so playback follows the host
                 automatically. Install it once, and every room just works.
               </p>
-              <SpecularButton
-                {...SPECULAR_PRIMARY}
-                size="md"
-                href="/downloads/syncflix-extension.zip"
-                download
-              >
-                <Download size={16} />
-                Download extension
-              </SpecularButton>
-              <p className="mt-4 text-xs text-muted-foreground">
-                Load it unpacked via <code className="font-mono-data">chrome://extensions</code>.
-                Instructions are included in the room page.
-              </p>
+              {/* Phones and tablets get the pitch but not the button: the download
+                  is a Chrome unpacked bundle installed from chrome://extensions,
+                  which no mobile browser can reach. */}
+              {isTouchDevice ? (
+                <p className="text-sm text-muted-foreground">
+                  Open this page on a computer to download the extension. Rooms still work here -
+                  you can join, chat and follow along on your phone or tablet.
+                </p>
+              ) : (
+                <>
+                  <SpecularButton
+                    {...SPECULAR_PRIMARY}
+                    size="md"
+                    href="/downloads/syncflix-extension.zip"
+                    download
+                  >
+                    <Download size={16} />
+                    Download extension
+                  </SpecularButton>
+                  <p className="mt-4 text-xs text-muted-foreground">
+                    Load it unpacked via{' '}
+                    <code className="font-mono-data">chrome://extensions</code>. Instructions are
+                    included in the room page.
+                  </p>
+                </>
+              )}
             </div>
           </section>
 

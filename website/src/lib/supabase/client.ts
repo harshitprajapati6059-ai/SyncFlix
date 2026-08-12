@@ -1,7 +1,7 @@
 /**
  * Supabase browser client.
  *
- * Used in Client Components ('use client') — e.g. AuthContext.
+ * Used in Client Components ('use client') - e.g. AuthContext.
  * Reads the public URL + anon key from NEXT_PUBLIC_* env vars.
  */
 import { createBrowserClient } from '@supabase/ssr';
@@ -30,7 +30,7 @@ export function createClient() {
         // offer plus a few dozen trickled ICE candidates inside a second, and
         // in a mesh call that is multiplied by the number of peers. Everything
         // over the limit is silently throttled away, which is what made calls
-        // fail to connect — or connect in only one direction, when one side's
+        // fail to connect - or connect in only one direction, when one side's
         // candidates survived and the other's did not.
         //
         // webrtc.ts also batches ICE candidates to keep the real rate low; this

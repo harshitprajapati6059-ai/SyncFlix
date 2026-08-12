@@ -7,6 +7,19 @@ const projectRoot = path.dirname(fileURLToPath(import.meta.url));
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   outputFileTracingRoot: projectRoot,
+  // Dev-only. Watch mode docks the room into an iframe on the streaming site,
+  // and Chrome 142+ refuses any request from a public page (youtube.com) to a
+  // local address - so a room served from localhost can never be framed there.
+  // Serving dev through a tunnel gives it a public https origin and the gate
+  // stops applying; these are the hosts those tunnels hand out, which the dev
+  // server must accept as cross-origin callers.
+  allowedDevOrigins: [
+    '*.devtunnels.ms',
+    '*.trycloudflare.com',
+    '*.ngrok-free.app',
+    '*.ngrok.io',
+    '*.loca.lt',
+  ],
   devIndicators: false,
   productionBrowserSourceMaps: true,
   distDir: process.env.DIST_DIR || '.next',

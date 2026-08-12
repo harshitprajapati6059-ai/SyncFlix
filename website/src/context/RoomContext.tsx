@@ -1,7 +1,7 @@
 'use client';
 
 /**
- * RoomContext — live room state, backed by a Supabase Realtime channel.
+ * RoomContext - live room state, backed by a Supabase Realtime channel.
  *
  * Everything the room UI reads (users, playback, sync, chat, event log) is
  * derived from two realtime primitives:
@@ -50,14 +50,17 @@ import {
   connectExtensionBridge,
   sendSyncEventToExtension,
   sendHostVideoToExtension,
+  sendRoomInfoToExtension,
 } from '@/services/extensionBridge';
 import {
   getSessionIdentity,
   clearRoomSession,
   setRoomHostSeq,
   setRoomHostOnly,
+  type SessionIdentity,
 } from '@/utils/session';
 import { youTubeWatchUrl } from '@/services/youtube';
+import { warmEmojiAssets } from '@/services/emojiAssets';
 import { toast } from 'sonner';
 import { Crown } from 'lucide-react';
 
@@ -127,20 +130,20 @@ interface RoomContextValue extends RoomContextState {
   /** Whose tile is enlarged into the speaker view, if anyone. */
   pinnedUserId: string | null;
   togglePinnedUser: (userId: string) => void;
-  /** Participants silenced *for us only* — they are not told, and can still talk to everyone else. */
+  /** Participants silenced *for us only* - they are not told, and can still talk to everyone else. */
   mutedUserIds: string[];
   toggleUserMuted: (userId: string) => void;
   /** Emoji currently floating over the tiles. */
   callReactions: CallReaction[];
   sendCallReaction: (emoji: string) => void;
-  /** Not reactive state — read imperatively (e.g. to set a <video> srcObject). */
+  /** Not reactive state - read imperatively (e.g. to set a <video> srcObject). */
   getLocalCallStream: () => MediaStream | null;
 
   // ─── In-page player plumbing ───────────────────────────────────────────────
   /** Declare the video the in-page player holds (null tears the player down). */
   setInPageVideo: (videoId: string | null) => void;
   /**
-   * Report the in-page player's real position. Updates local state only — the
+   * Report the in-page player's real position. Updates local state only - the
    * host's heartbeat interval is what puts it on the wire, exactly as with the
    * extension's POSITION_UPDATE.
    */
@@ -169,6 +172,15 @@ interface RoomProviderProps {
   children: React.ReactNode;
   roomCode?: string;
   isHost?: boolean;
+  /**
+   * Identity to run as, instead of this tab's own.
+   *
+   * Only the sidebar docked into a streaming page passes this. It is a frame on
+   * a third-party origin, so Chrome partitions its storage and it cannot read
+   * the sessionStorage identity the room tab holds - without being handed one it
+   * would walk into the room as a stranger, alongside the person it *is*.
+   */
+  identityOverride?: SessionIdentity | null;
 }
 
 /** How often the host broadcasts its position, in ms. */
@@ -181,7 +193,7 @@ const HEARTBEAT_INTERVAL_MS = 2000;
 const HOST_REJOIN_GRACE_MS = 10000;
 /**
  * The events the host-only lock gates. Play/pause is what the lock is for, but
- * seeking and rate changes move the room just as hard — leaving them open would
+ * seeking and rate changes move the room just as hard - leaving them open would
  * make the lock trivially bypassable by scrubbing instead of pausing.
  */
 const CONTROL_EVENTS: ReadonlySet<SyncEventType> = new Set([
@@ -235,21 +247,21 @@ function electHost(roster: PresenceUser[], heard: HostGrant | null): string | nu
 }
 /**
  * Why the call has no local media, in words. A denied prompt and an insecure
- * origin look identical from the call's side but need opposite advice — only
+ * origin look identical from the call's side but need opposite advice - only
  * one of them can be fixed from browser settings.
  */
 const CALL_MEDIA_TOAST: Record<CallMediaError, string> = {
   denied:
-    "Camera/mic access was denied — you can see and hear everyone, but they can't see or hear you. " +
+    "Camera/mic access was denied - you can see and hear everyone, but they can't see or hear you. " +
     'Allow access in your browser, then turn your camera on.',
   insecure:
-    'Camera and mic need a secure connection — this page is on plain http, so the browser will never ' +
+    'Camera and mic need a secure connection - this page is on plain http, so the browser will never ' +
     'offer a permission prompt. Open the room over https (or on localhost) to be seen and heard.',
   unavailable:
-    "No camera or mic was found — you can see and hear everyone, but they can't see or hear you.",
+    "No camera or mic was found - you can see and hear everyone, but they can't see or hear you.",
 };
 
-/** How long a reaction stays on screen — must match the float-up animation. */
+/** How long a reaction stays on screen - must match the float-up animation. */
 const REACTION_LIFETIME_MS = 4000;
 /** Ceiling on simultaneous floating emoji, so a spam burst can't bury the tiles. */
 const MAX_LIVE_REACTIONS = 30;
@@ -304,6 +316,8 @@ const INITIAL_EXTENSION: ExtensionState = {
   version: null,
   videoId: null,
   videoUrl: null,
+  sidebarAvailable: false,
+  sidebarActive: false,
 };
 
 const INITIAL_HOST_VIDEO: HostVideo = { videoId: null, videoUrl: null };
@@ -311,7 +325,7 @@ const INITIAL_HOST_VIDEO: HostVideo = { videoId: null, videoUrl: null };
 const INITIAL_IN_PAGE: InPagePlayerState = { active: false, videoId: null, videoUrl: null };
 
 // Monotonic id source for event-log entries and chat messages. The previous
-// ids were derived from list length, which repeats once the log is capped —
+// ids were derived from list length, which repeats once the log is capped -
 // duplicate React keys made entries render unreliably.
 let seq = 0;
 const nextId = (prefix: string) => `${prefix}-${++seq}`;
@@ -394,12 +408,21 @@ function withDeletion(messages: ChatMessage[], messageId: string, byUserId: stri
   return changed ? next : messages;
 }
 
-export function RoomProvider({ children, roomCode, isHost = false }: RoomProviderProps) {
+export function RoomProvider({
+  children,
+  roomCode,
+  isHost = false,
+  identityOverride = null,
+}: RoomProviderProps) {
   const code = roomCode ?? '------';
 
   // Anonymous identity for this tab. Role prefers what Create/Join stored;
-  // falls back to the URL-derived isHost hint.
-  const identity = useMemo(() => getSessionIdentity(isHost ? 'host' : 'viewer'), [isHost]);
+  // falls back to the URL-derived isHost hint. An override (the docked sidebar)
+  // wins outright - it is continuing someone's existing seat, not taking a new one.
+  const identity = useMemo(
+    () => identityOverride ?? getSessionIdentity(isHost ? 'host' : 'viewer'),
+    [identityOverride, isHost]
+  );
   const role: UserRole = identity.role;
 
   const [room] = useState<Room>({
@@ -430,6 +453,10 @@ export function RoomProvider({ children, roomCode, isHost = false }: RoomProvide
     mediaError: null,
     screenSharing: false,
     canScreenShare: false,
+    screenShareBlocked: null,
+    canSwitchCamera: false,
+    cameraFacing: 'user',
+    mediaEpoch: 0,
     peers: {},
   });
   const [remoteStreams, setRemoteStreams] = useState<Record<string, MediaStream>>({});
@@ -448,14 +475,14 @@ export function RoomProvider({ children, roomCode, isHost = false }: RoomProvide
   // for the rule (a hostSeq grant, else earliest joinedAt).
   // joinedAt is pinned per room in sessionStorage, so reloading the page keeps
   // the host at the front of the roster instead of sending them to the back.
-  // (The url/session role is only a display hint until presence first syncs —
+  // (The url/session role is only a display hint until presence first syncs -
   // trusting it allowed anyone pasting the host's URL to become a second host,
   // and two heartbeating hosts yank each other's playback around.)
   //
   // A reload still drops the host out of presence for a second or two. Rather
   // than promote a viewer for that blink and demote them again, the role is
   // held open for HOST_REJOIN_GRACE_MS. Election stays a pure function of the
-  // roster — the grace only delays it — so every client agrees on the outcome.
+  // roster - the grace only delays it - so every client agrees on the outcome.
   const [hostId, setHostId] = useState<string | null>(null);
   const hostGoneAt = useRef<number | null>(null);
   // The latest handover heard on the wire. Every client applies it on arrival,
@@ -466,7 +493,7 @@ export function RoomProvider({ children, roomCode, isHost = false }: RoomProvide
     const elected = electHost(presenceUsers, heardGrant);
     if (elected === null) return; // presence hasn't synced yet
 
-    // Either nobody held the role, or the current holder is still connected —
+    // Either nobody held the role, or the current holder is still connected -
     // in which case the roster order (not the grace timer) decides.
     if (hostId === null || presenceUsers.some((u) => u.userId === hostId)) {
       hostGoneAt.current = null;
@@ -554,7 +581,7 @@ export function RoomProvider({ children, roomCode, isHost = false }: RoomProvide
     []
   );
 
-  // Subscribers to remote sync events — currently just the in-page player.
+  // Subscribers to remote sync events - currently just the in-page player.
   // A ref-held Set rather than state: handlers register during the player's
   // effect and must not re-run the channel subscription that feeds them.
   const remoteSyncHandlers = useRef<Set<RemoteSyncHandler>>(new Set());
@@ -567,7 +594,7 @@ export function RoomProvider({ children, roomCode, isHost = false }: RoomProvide
 
   // Lets the heartbeat read the in-page player's position at send time rather
   // than reusing the once-a-second React state, which is up to a full tick old
-  // by the time it goes out — a systematic bias big enough that viewers were
+  // by the time it goes out - a systematic bias big enough that viewers were
   // getting corrected backwards on a loop.
   const positionSampler = useRef<PositionSampler | null>(null);
   const registerPositionSampler = useCallback((sampler: PositionSampler) => {
@@ -577,7 +604,7 @@ export function RoomProvider({ children, roomCode, isHost = false }: RoomProvide
     };
   }, []);
 
-  // The extension can't be sampled synchronously — it pushes a position once a
+  // The extension can't be sampled synchronously - it pushes a position once a
   // second from another tab. Timestamping each report lets the heartbeat age it
   // forward instead of broadcasting a position up to a full second old, which
   // had every viewer being corrected backwards on every tick.
@@ -623,6 +650,13 @@ export function RoomProvider({ children, roomCode, isHost = false }: RoomProvide
     []
   );
 
+  // Being in a room means chat and reactions are moments away, so the Apple
+  // emoji pack is pulled down now, in the background, rather than on the tap
+  // that first needs it. See emojiAssets.
+  useEffect(() => {
+    warmEmojiAssets();
+  }, []);
+
   // ─── Establish the live channel ────────────────────────────────────────────
   useEffect(() => {
     if (code === '------') return; // no valid room code
@@ -647,8 +681,8 @@ export function RoomProvider({ children, roomCode, isHost = false }: RoomProvide
     const callManager = createCallManager(channel, identity.userId);
     callManagerRef.current = callManager;
 
-    // A denied camera/mic no longer keeps you out of the call — you join
-    // receive-only and can still see and hear everyone — so warn once on the
+    // A denied camera/mic no longer keeps you out of the call - you join
+    // receive-only and can still see and hear everyone - so warn once on the
     // transition into the call rather than reporting it as a failure to join.
     let warnedAboutMedia = false;
     const unsubLocalCallState = callManager.onLocalStateChange((state) => {
@@ -680,7 +714,7 @@ export function RoomProvider({ children, roomCode, isHost = false }: RoomProvide
     });
     const unsubBandwidthSafeguard = callManager.onBandwidthSafeguard(() => {
       toast.info(
-        "Camera's off to save bandwidth in this larger call — turn it on manually if you'd like."
+        "Camera's off to save bandwidth in this larger call - turn it on manually if you'd like."
       );
     });
 
@@ -689,7 +723,7 @@ export function RoomProvider({ children, roomCode, isHost = false }: RoomProvide
     });
 
     channel.onPresenceChange((incoming) => {
-      // Stored raw — the election effect above decides who wears the crown.
+      // Stored raw - the election effect above decides who wears the crown.
       setPresenceUsers(incoming);
     });
 
@@ -793,7 +827,7 @@ export function RoomProvider({ children, roomCode, isHost = false }: RoomProvide
     // Position heartbeat from the host: viewers snap to it and measure drift.
     channel.subscribe('POSITION_UPDATE', (payload, userId) => {
       if (userId === identity.userId) return; // ignore our own heartbeat echo
-      // Only the elected host's heartbeat is authoritative — a stale tab that
+      // Only the elected host's heartbeat is authoritative - a stale tab that
       // still believes it's host must not fight over our playback.
       if (hostIdRef.current !== null && userId !== hostIdRef.current) return;
       noteHostVideo(userId, payload);
@@ -831,8 +865,8 @@ export function RoomProvider({ children, roomCode, isHost = false }: RoomProvide
     });
 
     // The host handing the role to someone else. Only the recipient acts on it:
-    // they publish the grant into their own presence and every client — this one
-    // included — re-elects from the roster it produces.
+    // they publish the grant into their own presence and every client - this one
+    // included - re-elects from the roster it produces.
     channel.subscribe('HOST_TRANSFER', (payload, userId, username) => {
       // Only the sitting host may give the role away.
       if (hostIdRef.current !== null && userId !== hostIdRef.current) return;
@@ -956,7 +990,7 @@ export function RoomProvider({ children, roomCode, isHost = false }: RoomProvide
   }, [code]);
 
   // Keep the call manager's peer list in step with who's actually in the call,
-  // as learned from presence (inCall flag) — same roster UsersPanel reads.
+  // as learned from presence (inCall flag) - same roster UsersPanel reads.
   useEffect(() => {
     const inCallIds = presenceUsers.filter((u) => u.inCall).map((u) => u.userId);
     callManagerRef.current?.syncPeers(inCallIds);
@@ -994,11 +1028,11 @@ export function RoomProvider({ children, roomCode, isHost = false }: RoomProvide
       },
       onPlayerEvent: (event, payload) => {
         // While our player tab is on a different video than the host, its
-        // events describe content the room isn't watching — neither our local
+        // events describe content the room isn't watching - neither our local
         // room display nor the other participants should receive them.
         if (mismatchRef.current) return;
         if (event === 'POSITION_UPDATE') {
-          // Real player position from our own video tab — update local state
+          // Real player position from our own video tab - update local state
           // only; the host's heartbeat interval broadcasts it to the room.
           const t = payload.currentTime;
           const playing = Boolean(payload.playing);
@@ -1019,7 +1053,7 @@ export function RoomProvider({ children, roomCode, isHost = false }: RoomProvide
         // broadcast to the room. The channel echoes it back (self: true) and
         // the subscription handlers update local state from the echo. Goes
         // through broadcastEvent so a locked room drops a viewer's actions here
-        // — their own tab still plays, it just stops moving everyone else.
+        // - their own tab still plays, it just stops moving everyone else.
         broadcastEvent(event, payload);
       },
     });
@@ -1045,19 +1079,33 @@ export function RoomProvider({ children, roomCode, isHost = false }: RoomProvide
   }, [amHost, extensionState, inPagePlayer]);
 
   // Report the host's video URL down to the extension so its popup can offer
-  // an "Open video" link. Re-sent on every extension state message — the MV3
+  // an "Open video" link. Re-sent on every extension state message - the MV3
   // worker forgets it when suspended, and this keeps it re-taught for free.
   useEffect(() => {
     if (extensionState.status === 'disconnected') return; // no bridge to talk to
     sendHostVideoToExtension(hostVideo.videoUrl);
   }, [hostVideo.videoUrl, extensionState]);
 
+  // Teach the extension who we are and which room we're in, so it can dock the
+  // sidebar into a streaming tab on its own - including from the streaming page
+  // itself, hours later, with this tab long since closed. Re-sent alongside the
+  // host video for the same reason: a suspended worker forgets both.
+  useEffect(() => {
+    if (extensionState.status === 'disconnected') return;
+    sendRoomInfoToExtension({
+      code,
+      userId: identity.userId,
+      username: identity.username,
+      role,
+    });
+  }, [code, identity.userId, identity.username, role, extensionState]);
+
   // ─── Host position heartbeat ────────────────────────────────────────────────
   // Runs on the *elected* host (derived from presence), not the URL role. The
   // heartbeat is stamped with the host's video identity so viewers on another
   // video can refuse it and show a "watch the same video" link instead.
   useEffect(() => {
-    // hostId === null means presence hasn't synced yet — during that window
+    // hostId === null means presence hasn't synced yet - during that window
     // amHost falls back to the URL role hint, which must never be enough to
     // start heartbeating (anyone can paste a &role=host URL).
     if (hostId === null || !amHost || connectionStatus !== 'connected') return;
@@ -1114,7 +1162,7 @@ export function RoomProvider({ children, roomCode, isHost = false }: RoomProvide
   ]);
 
   // The single exit onto the wire for player events, from both the in-page
-  // player and the extension bridge — so the host-only lock is enforced in one
+  // player and the extension bridge - so the host-only lock is enforced in one
   // place rather than once per playback path.
   const broadcastEvent = useCallback((type: SyncEventType, payload: Record<string, unknown>) => {
     if (CONTROL_EVENTS.has(type) && hostOnlyRef.current && !amHostRef.current) return;
@@ -1178,8 +1226,8 @@ export function RoomProvider({ children, roomCode, isHost = false }: RoomProvide
     void callManagerRef.current?.toggleScreenShare();
   }, []);
 
-  // While sharing, our own tile should show what everyone else is receiving —
-  // the screen — rather than the camera still running behind it.
+  // While sharing, our own tile should show what everyone else is receiving -
+  // the screen - rather than the camera still running behind it.
   const getLocalCallStream = useCallback(
     () =>
       callManagerRef.current?.getScreenStream() ?? callManagerRef.current?.getLocalStream() ?? null,
@@ -1321,7 +1369,7 @@ export function RoomProvider({ children, roomCode, isHost = false }: RoomProvide
   const leaveRoom = useCallback(() => {
     channelRef.current?.disconnect();
     channelRef.current = null;
-    // Deliberate exit, not a reload — drop everything pinned to this room so
+    // Deliberate exit, not a reload - drop everything pinned to this room so
     // walking back in later doesn't reclaim host from whoever inherited it.
     clearRoomSession(code);
     if (typeof window !== 'undefined') {

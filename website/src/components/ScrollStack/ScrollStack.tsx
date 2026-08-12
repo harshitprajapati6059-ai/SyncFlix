@@ -104,7 +104,7 @@ const ScrollStack = ({
     if (useWindowScroll) {
       // With ScrollSmoother active, the visual position is the *smoothed*
       // value (scrollTop() returns -currentY, the rendered offset), not
-      // window.scrollY — pin math must follow what the eye sees.
+      // window.scrollY - pin math must follow what the eye sees.
       const smoother = ScrollSmoother.get();
       return {
         scrollTop: smoother ? smoother.scrollTop() : window.scrollY,
@@ -269,7 +269,7 @@ const ScrollStack = ({
     // Touch / reduced motion: pin with CSS `position: sticky` and run nothing
     // per frame. On a phone the scroll position is composited off the main
     // thread, so a JS transform driven by a scroll value the main thread only
-    // learns about later always trails the page and then snaps back — that
+    // learns about later always trails the page and then snaps back - that
     // mismatch is the vibration. Sticky is resolved by the compositor, so it
     // simply cannot disagree with the scroll.
     if (staticStack) {

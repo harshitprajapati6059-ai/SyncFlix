@@ -33,6 +33,7 @@ export default function EmojiPickerButton({
   ariaLabel = 'Add emoji',
   buttonClassName,
   onOpenChange,
+  closeOnSelect = true,
 }: {
   onEmojiSelect: (emoji: string) => void;
   /** Trigger contents. Defaults to the composer's smiley. */
@@ -40,6 +41,15 @@ export default function EmojiPickerButton({
   ariaLabel?: string;
   /** Replaces the default trigger styling outright when supplied. */
   buttonClassName?: string;
+  /**
+   * Whether one pick dismisses the panel.
+   *
+   * False where picking is expected to repeat - writing a run of emoji into a
+   * message, throwing reactions at a call - so the panel behaves like a
+   * keyboard: it stays up until you put it away. The trigger, a click outside
+   * and Escape all still close it.
+   */
+  closeOnSelect?: boolean;
   /**
    * Fires as the panel opens and closes. A surrounding popover needs this: the
    * panel is portaled to <body>, so clicks inside it look like outside clicks
@@ -50,6 +60,11 @@ export default function EmojiPickerButton({
   const [open, setOpen] = useState(false);
   const onOpenChangeRef = useRef(onOpenChange);
   onOpenChangeRef.current = onOpenChange;
+  // The picker keeps the click handler it was mounted with, so with the panel
+  // staying open across picks a callback passed by value would go stale after
+  // the first one. Every pick goes through this ref to reach the current one.
+  const onEmojiSelectRef = useRef(onEmojiSelect);
+  onEmojiSelectRef.current = onEmojiSelect;
   useEffect(() => {
     onOpenChangeRef.current?.(open);
   }, [open]);
@@ -120,10 +135,13 @@ export default function EmojiPickerButton({
     };
   }, [open]);
 
-  const handleEmojiClick = (data: EmojiClickData) => {
-    onEmojiSelect(data.emoji);
-    setOpen(false);
-  };
+  const closeOnSelectRef = useRef(closeOnSelect);
+  closeOnSelectRef.current = closeOnSelect;
+
+  const handleEmojiClick = useCallback((data: EmojiClickData) => {
+    onEmojiSelectRef.current(data.emoji);
+    if (closeOnSelectRef.current) setOpen(false);
+  }, []);
 
   return (
     <>

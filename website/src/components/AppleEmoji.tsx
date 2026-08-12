@@ -3,20 +3,9 @@
 import React, { useMemo } from 'react';
 import { Emoji, EmojiStyle } from 'emoji-picker-react';
 import emojiRegexFn from 'emoji-regex';
-
-// Emoji sequence -> unified codepoint id never changes at runtime, so it's
-// safe to cache process-wide instead of recomputing per render/instance.
-const unifiedCache = new Map<string, string>();
-
-function toUnified(sequence: string): string {
-  const cached = unifiedCache.get(sequence);
-  if (cached) return cached;
-  const unified = Array.from(sequence)
-    .map((char) => char.codePointAt(0)!.toString(16))
-    .join('-');
-  unifiedCache.set(sequence, unified);
-  return unified;
-}
+// Shared with the warm-up so both name the same file for the same emoji - a
+// preload under a different name would be a second copy, not a head start.
+import { toUnified } from '@/services/emojiAssets';
 
 type Segment = { text: string } | { unified: string };
 

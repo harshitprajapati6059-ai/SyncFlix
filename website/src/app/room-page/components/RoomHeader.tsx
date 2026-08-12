@@ -20,7 +20,7 @@ export default function RoomHeader() {
   const [showInstallHelp, setShowInstallHelp] = useState(false);
   const [showUsageHelp, setShowUsageHelp] = useState(false);
 
-  // Built after mount — the link needs window.location.origin, which the
+  // Built after mount - the link needs window.location.origin, which the
   // server render doesn't have.
   const [inviteLink, setInviteLink] = useState('');
   useEffect(() => setInviteLink(buildInviteLink(room?.code ?? '')), [room?.code]);
@@ -64,7 +64,7 @@ export default function RoomHeader() {
           icon={Link2}
           size={13}
           className="text-xs text-muted-foreground hover:text-foreground shrink-0"
-          title={inviteLink ? `Copy invite link — ${inviteLink}` : 'Copy invite link'}
+          title={inviteLink ? `Copy invite link - ${inviteLink}` : 'Copy invite link'}
         >
           <span className="hidden md:inline">Copy invite link</span>
         </CopyButton>

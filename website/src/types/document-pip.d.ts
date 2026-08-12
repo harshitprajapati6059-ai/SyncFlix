@@ -1,6 +1,6 @@
 /**
  * Minimal ambient types for the Document Picture-in-Picture API.
- * Not yet in TypeScript's DOM lib — supported in Chrome/Edge 116+.
+ * Not yet in TypeScript's DOM lib - supported in Chrome/Edge 116+.
  * https://developer.chrome.com/docs/web-platform/document-picture-in-picture
  */
 interface DocumentPictureInPicture {

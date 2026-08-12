@@ -1,5 +1,5 @@
 /**
- * Build script — bundles each extension entry point with esbuild and copies
+ * Build script - bundles each extension entry point with esbuild and copies
  * static assets into dist/. Load dist/ as an unpacked extension in Chrome.
  * A production build also zips dist/ into the website's public/downloads/
  * folder so the site can offer it as a direct download.
@@ -21,13 +21,16 @@ const options = {
     background: 'src/background.ts',
     bridge: 'src/bridge.ts',
     player: 'src/player.ts',
+    sidebar: 'src/sidebar.ts',
     'netflix-page': 'src/netflix-page.ts',
     popup: 'src/popup.ts',
   },
   bundle: true,
   outdir: 'dist',
   format: 'iife', // content scripts and the service worker run as classic scripts
-  target: 'chrome111', // manifest minimum_chrome_version — MAIN-world content scripts need 111
+  // manifest minimum_chrome_version - MAIN-world content scripts need 111, the
+  // sidebar's top-layer panel needs the popover API at 114.
+  target: 'chrome114',
   sourcemap: watch ? 'inline' : false,
   logLevel: 'info',
 };

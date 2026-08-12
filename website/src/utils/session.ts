@@ -1,5 +1,5 @@
 /**
- * Session identity — anonymous, per-tab identity for a SyncFlix participant.
+ * Session identity - anonymous, per-tab identity for a SyncFlix participant.
  *
  * SyncFlix has no accounts and no auth. A participant is just a random userId
  * plus a suggested username, held in sessionStorage for the life of the tab.
@@ -42,7 +42,7 @@ export function setSessionIdentity(identity: SessionIdentity): void {
  */
 export function getSessionIdentity(roleHint: UserRole = 'viewer'): SessionIdentity {
   if (typeof sessionStorage === 'undefined') {
-    // SSR / no storage — return an ephemeral identity; the client will re-read.
+    // SSR / no storage - return an ephemeral identity; the client will re-read.
     return { userId: generateUserId(), username: generateUsername(), role: roleHint };
   }
 
@@ -89,7 +89,7 @@ export function getRoomJoinedAt(roomCode: string): string {
 }
 
 /**
- * This tab's host-transfer counter for a room — 0 when the role was never
+ * This tab's host-transfer counter for a room - 0 when the role was never
  * handed to us. Published into presence; the highest counter in the room is
  * host. Persisted for the same reason as joinedAt: a host who was *given* the
  * role must keep it across a reload.

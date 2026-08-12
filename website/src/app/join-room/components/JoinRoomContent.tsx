@@ -13,7 +13,7 @@ import { setSessionIdentity } from '@/utils/session';
 type ErrorType = 'invalid_format' | 'not_found' | 'expired' | 'network' | null;
 
 const ERROR_MESSAGES: Record<NonNullable<ErrorType>, string> = {
-  invalid_format: 'Room codes are 6 characters — letters and numbers only.',
+  invalid_format: 'Room codes are 6 characters - letters and numbers only.',
   not_found: 'No active room found with that code. Check the code and try again.',
   expired: 'That room has expired. Ask the host to create a new one.',
   network: 'Connection failed. Check your network and try again.',
@@ -33,7 +33,7 @@ export default function JoinRoomContent() {
   const nameRef = useRef<HTMLInputElement>(null);
 
   // With the code already filled in, the only thing left to decide is the
-  // display name — so start there.
+  // display name - so start there.
   useEffect(() => {
     if (invitedCode) {
       setCode(invitedCode);
@@ -138,7 +138,7 @@ export default function JoinRoomContent() {
             <h1 className="text-lg font-semibold text-foreground mb-1">Join a room</h1>
             <p className="text-xs text-muted-foreground">
               {invitedCode
-                ? "You've been invited — pick a display name and you're in."
+                ? "You've been invited - pick a display name and you're in."
                 : 'Enter the 6-character code shared by the host.'}
             </p>
           </div>

@@ -1,27 +1,47 @@
 /**
- * Bridge content script — runs on the SyncFlix website.
+ * Bridge content script - runs on the SyncFlix website.
  *
  * Relays messages between the room page (via window.postMessage) and the
  * background service worker (via a long-lived Port):
  *
  *   page EXTENSION_PING  → reply EXTENSION_HELLO, forward GET_STATE to worker
  *   page SYNC_EVENT      → worker (routed to the active video tab)
+ *   page ROOM_INFO       → worker (identity for the docked sidebar)
+ *   page OPEN/CLOSE_SIDEBAR → worker (dock or tear down the sidebar)
  *   worker SYNC_EVENT    → page (local player actions from the video tab)
  *   worker EXTENSION_STATE → page (drives the ExtensionState UI)
+ *
+ * It runs in frames as well as top-level tabs, because the docked sidebar is an
+ * iframe of this same site and needs the very same relay - that is what lets
+ * playback sync keep working after the original room tab is closed.
  */
 
 import {
   BRIDGE_PORT,
+  COMPANION_PORT,
   EXT_SOURCE,
   PAGE_SOURCE,
   PROTOCOL_VERSION,
+  type ExtensionStatePayload,
   type PortMessage,
+  type RoomInfo,
   type WindowEnvelope,
 } from './messages';
 
 const RECONNECT_DELAY_MS = 1000;
 
+/**
+ * This script only ever runs on the SyncFlix site, so being framed at all means
+ * we are the panel docked into a streaming page. The worker needs the two told
+ * apart: a room tab stands down while the sidebar holds the room, and it can
+ * only know to do that if the sidebar announces itself as something else.
+ */
+const isCompanion = window.top !== window.self;
+const PORT_NAME = isCompanion ? COMPANION_PORT : BRIDGE_PORT;
+
 let port: chrome.runtime.Port | null = null;
+/** The last thing the worker told us, so a degraded notice can keep the parts of it that still hold. */
+let lastState: ExtensionStatePayload | null = null;
 
 function postToPage(type: WindowEnvelope['type'], payload?: unknown): void {
   const envelope: WindowEnvelope = { source: EXT_SOURCE, v: PROTOCOL_VERSION, type, payload };
@@ -30,7 +50,7 @@ function postToPage(type: WindowEnvelope['type'], payload?: unknown): void {
 
 function connect(): void {
   try {
-    port = chrome.runtime.connect({ name: BRIDGE_PORT });
+    port = chrome.runtime.connect({ name: PORT_NAME });
   } catch {
     // Extension was reloaded/updated and this content script is orphaned.
     port = null;
@@ -39,6 +59,7 @@ function connect(): void {
 
   port.onMessage.addListener((msg: PortMessage) => {
     if (msg.type === 'EXTENSION_STATE') {
+      lastState = msg.payload;
       postToPage('EXTENSION_STATE', msg.payload);
     } else if (msg.type === 'SYNC_EVENT') {
       postToPage('SYNC_EVENT', msg.payload);
@@ -46,10 +67,23 @@ function connect(): void {
   });
 
   port.onDisconnect.addListener(() => {
-    // Worker suspended or extension reloaded — tell the page we're degraded,
+    // Worker suspended or extension reloaded - tell the page we're degraded,
     // then keep retrying (a revived worker accepts the reconnect immediately).
+    //
+    // Only the parts that genuinely went with the worker are cleared. The
+    // docked sidebar is a frame in a streaming page and is still there, so
+    // reporting it as gone would tell a handed-over room tab to take the room
+    // back - dropping the sidebar's call a second later when we reconnect and
+    // the truth arrives. The player fields go because routing to the video tab
+    // really has stopped.
     port = null;
-    postToPage('EXTENSION_STATE', { status: 'waiting', platform: null, version: '' });
+    postToPage('EXTENSION_STATE', {
+      ...lastState,
+      status: 'waiting',
+      platform: null,
+      videoId: null,
+      videoUrl: null,
+    });
     window.setTimeout(connect, RECONNECT_DELAY_MS);
   });
 
@@ -62,7 +96,10 @@ window.addEventListener('message', (event: MessageEvent) => {
   if (!data || data.source !== PAGE_SOURCE) return;
 
   if (data.type === 'EXTENSION_PING') {
-    postToPage('EXTENSION_HELLO', { version: chrome.runtime.getManifest().version });
+    postToPage('EXTENSION_HELLO', {
+      version: chrome.runtime.getManifest().version,
+      isCompanion,
+    });
     if (port) {
       port.postMessage({ type: 'GET_STATE' } satisfies PortMessage);
     } else {
@@ -73,6 +110,20 @@ window.addEventListener('message', (event: MessageEvent) => {
   } else if (data.type === 'HOST_VIDEO') {
     const { url } = (data.payload ?? {}) as { url?: string | null };
     port?.postMessage({ type: 'HOST_VIDEO', payload: { url: url ?? null } } satisfies PortMessage);
+  } else if (data.type === 'ROOM_INFO') {
+    // The page knows the room and who it is; we know the origin it's served
+    // from, which is what the sidebar needs to build its frame URL.
+    const info = (data.payload ?? {}) as Omit<RoomInfo, 'origin'>;
+    if (info.code && info.userId) {
+      port?.postMessage({
+        type: 'ROOM_INFO',
+        payload: { ...info, origin: window.location.origin },
+      } satisfies PortMessage);
+    }
+  } else if (data.type === 'OPEN_SIDEBAR') {
+    port?.postMessage({ type: 'OPEN_SIDEBAR' } satisfies PortMessage);
+  } else if (data.type === 'CLOSE_SIDEBAR') {
+    port?.postMessage({ type: 'CLOSE_SIDEBAR' } satisfies PortMessage);
   }
 });
 

@@ -1,5 +1,5 @@
 /**
- * Message protocol — the single source of truth for every envelope that crosses
+ * Message protocol - the single source of truth for every envelope that crosses
  * a context boundary.
  *
  * Two transports:
@@ -7,7 +7,7 @@
  *   - chrome.runtime Port content scripts ⇄ background service worker
  *
  * The page-side mirror of this protocol lives in
- * website/src/services/extensionBridge.ts — keep the two in sync.
+ * website/src/services/extensionBridge.ts - keep the two in sync.
  */
 
 // ─── Identity tags on window messages ────────────────────────────────────────
@@ -20,6 +20,26 @@ export const PAGE_SOURCE = 'syncflix-page';
 export const EXT_SOURCE = 'syncflix-ext';
 
 export const PROTOCOL_VERSION = 1;
+
+// ─── Room identity (for the docked sidebar) ─────────────────────────────────
+
+/**
+ * Everything the extension needs to open the room in a sidebar on a streaming
+ * page, without the room tab being involved - or even still open.
+ *
+ * The sidebar is an iframe of the site's /companion route, and Chrome
+ * partitions storage for a third-party frame, so the frame cannot read the
+ * sessionStorage identity its own origin holds in the room tab. Identity
+ * therefore travels here, in the URL the extension builds.
+ */
+export interface RoomInfo {
+  code: string;
+  userId: string;
+  username: string;
+  role: 'host' | 'viewer';
+  /** Origin of the SyncFlix site the room tab is on - localhost in dev. */
+  origin: string;
+}
 
 // ─── Sync events ─────────────────────────────────────────────────────────────
 // Subset of the website's SyncEventType that the extension produces/consumes.
@@ -39,7 +59,7 @@ export interface ExtensionStatePayload {
   status: 'connected' | 'waiting';
   platform: string | null;
   version: string;
-  /** SyncFlix room tabs currently bridged. Diagnostic only — the popup shows it. */
+  /** SyncFlix room tabs currently bridged. Diagnostic only - the popup shows it. */
   roomTabs: number;
   /** Player tabs the worker can route to. 0 means sync events have nowhere to go. */
   playerTabs: number;
@@ -49,6 +69,18 @@ export interface ExtensionStatePayload {
   /** The room host's video URL, reported down by the page. Drives the popup's
    *  "Open video" link so a mismatched machine can jump to the right video. */
   hostVideoUrl: string | null;
+
+  // ─── Docked sidebar ───────────────────────────────────────────────────────
+  /** True once the extension knows a room it could open a sidebar into. */
+  roomKnown: boolean;
+  /** True when some player tab is able to host the sidebar right now. */
+  sidebarAvailable: boolean;
+  /**
+   * True while a companion frame is live in the room. The room tab watches this
+   * to stand down: the sidebar is a full participant, so a room tab that stayed
+   * connected would put the same person in the call twice.
+   */
+  sidebarActive: boolean;
 }
 
 // ─── window.postMessage envelopes ───────────────────────────────────────────
@@ -56,7 +88,15 @@ export interface ExtensionStatePayload {
 export interface WindowEnvelope {
   source: typeof PAGE_SOURCE | typeof EXT_SOURCE;
   v: number;
-  type: 'EXTENSION_PING' | 'EXTENSION_HELLO' | 'EXTENSION_STATE' | 'SYNC_EVENT' | 'HOST_VIDEO';
+  type:
+    | 'EXTENSION_PING'
+    | 'EXTENSION_HELLO'
+    | 'EXTENSION_STATE'
+    | 'SYNC_EVENT'
+    | 'HOST_VIDEO'
+    | 'ROOM_INFO'
+    | 'OPEN_SIDEBAR'
+    | 'CLOSE_SIDEBAR';
   payload?: unknown;
 }
 
@@ -92,8 +132,25 @@ export type PortMessage =
   | { type: 'ADAPTER_LOST' }
   | { type: 'SYNC_EVENT'; payload: SyncEventEnvelope }
   /** Page → worker: the room host's current video URL (for the popup link). */
-  | { type: 'HOST_VIDEO'; payload: { url: string | null } };
+  | { type: 'HOST_VIDEO'; payload: { url: string | null } }
+  /** Page → worker: who we are and which room, so the sidebar can be opened. */
+  | { type: 'ROOM_INFO'; payload: RoomInfo }
+  /**
+   * A request to dock the sidebar, and the worker's relay of it to the tab that
+   * will host it. The payload is attached on the way down: the sidebar script
+   * has no idea which room it belongs to until it's told.
+   */
+  | { type: 'OPEN_SIDEBAR'; payload?: RoomInfo }
+  | { type: 'CLOSE_SIDEBAR' };
 
 /** Port names, so the service worker knows which kind of tab connected. */
 export const BRIDGE_PORT = 'bridge';
 export const PLAYER_PORT = 'player';
+/** The sidebar host script on a streaming page - receives OPEN/CLOSE commands. */
+export const SIDEBAR_PORT = 'sidebar';
+/**
+ * The room UI running *inside* the docked sidebar. Same script as BRIDGE_PORT,
+ * different name: the worker has to tell a room tab (which must stand down when
+ * the sidebar takes over) from the sidebar frame itself (which must not).
+ */
+export const COMPANION_PORT = 'companion';

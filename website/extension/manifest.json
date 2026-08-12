@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "SyncFlix",
-  "version": "0.3.0",
-  "minimum_chrome_version": "111",
+  "version": "0.4.0",
+  "minimum_chrome_version": "114",
   "description": "Synchronizes video playback with your SyncFlix watch-party room.",
   "background": {
     "service_worker": "background.js"
@@ -12,10 +12,16 @@
       "matches": [
         "http://localhost:4028/*",
         "https://syncflix.netlify.app/*",
-        "https://*.netlify.app/*"
+        "https://*.netlify.app/*",
+        "https://*.devtunnels.ms/*",
+        "https://*.trycloudflare.com/*",
+        "https://*.ngrok-free.app/*",
+        "https://*.ngrok.io/*",
+        "https://*.loca.lt/*"
       ],
       "js": ["bridge.js"],
-      "run_at": "document_idle"
+      "run_at": "document_idle",
+      "all_frames": true
     },
     {
       "matches": [
@@ -42,7 +48,7 @@
         "https://*.amazon.co.jp/gp/video/*",
         "https://*.amazon.com.au/gp/video/*"
       ],
-      "js": ["player.js"],
+      "js": ["player.js", "sidebar.js"],
       "run_at": "document_idle"
     },
     {

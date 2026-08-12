@@ -1,12 +1,12 @@
 /**
- * YouTube IFrame Player API — URL parsing and one-time script loading.
+ * YouTube IFrame Player API - URL parsing and one-time script loading.
  *
  * This is the extension-free playback path: where the extension drives a real
  * youtube.com tab from the outside, this embeds a player we own directly in the
  * room page. It is the only way to run a synced watch party on a phone, since
  * no mobile browser worth targeting supports extensions.
  *
- * Netflix has no equivalent — its player cannot be embedded off-site, so the
+ * Netflix has no equivalent - its player cannot be embedded off-site, so the
  * in-page path is YouTube-only by construction.
  */
 

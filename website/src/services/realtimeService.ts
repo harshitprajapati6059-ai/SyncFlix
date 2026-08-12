@@ -1,5 +1,5 @@
 /**
- * Realtime service — Supabase Realtime channel management.
+ * Realtime service - Supabase Realtime channel management.
  *
  * Rooms are ephemeral: they exist only while users are connected. There is no
  * database. A "room" is simply a Supabase Realtime channel named after the room
@@ -62,8 +62,8 @@ interface PresenceState {
    * the metas it competes with survive, so after a reload the pre-reload meta
    * outranked the live one forever.
    *
-   * Only ever compared against other metas for the *same* key — i.e. stamps
-   * produced by one machine's clock — so cross-device clock skew never matters.
+   * Only ever compared against other metas for the *same* key - i.e. stamps
+   * produced by one machine's clock - so cross-device clock skew never matters.
    */
   at: number;
   hostSeq: number;
@@ -74,7 +74,7 @@ interface PresenceState {
   screenSharing?: boolean;
   // Needed so this can be handed to channel.track() as a payload. It also means
   // a field can be *written* into presence that the projection below never
-  // reads back out, with nothing to catch it — see CALL_FLAG_KEYS.
+  // reads back out, with nothing to catch it - see CALL_FLAG_KEYS.
   [key: string]: unknown;
 }
 
@@ -86,7 +86,7 @@ type CallFlags = Pick<PresenceUser, 'inCall' | 'cameraOn' | 'micOn' | 'screenSha
  *
  * The mapped type is the point: `Required` forces this object to name every key
  * in CallFlags, so adding a flag there without adding it here fails to compile.
- * That is what stops the projection from silently dropping a field — which is
+ * That is what stops the projection from silently dropping a field - which is
  * precisely how `screenSharing` came to be published by the sharer and never
  * seen by anyone else, leaving a shared screen invisible to the whole room.
  */
@@ -106,29 +106,33 @@ function callFlagsOf(meta: PresenceState): CallFlags {
 }
 
 /**
- * The current meta for a presence key.
+ * Orders two metas for the same presence key by how recently they were tracked.
  *
- * A key routinely holds more than one. Re-tracking — how a call-state change or
- * a host handover is published — appends a meta rather than replacing one, and
- * the superseded metas are never evicted, not even once the connection that
- * wrote them is gone. So a key accumulates every state a user has ever been in,
- * in no guaranteed order, and picking the live one is entirely up to us.
+ * `at` (wall-clock at track() time) does the work. An incrementing `rev` can't:
+ * it restarts at 1 on every page load while the metas it competes with survive,
+ * so after a refresh the pre-refresh meta won forever and the viewer stayed
+ * frozen on old state until they themselves reloaded. `rev` only breaks ties
+ * inside a single millisecond.
  *
- * `at` (wall-clock at track() time) is what picks it. An incrementing `rev`
- * can't: it restarts at 1 on every page load while the stale metas it competes
- * with survive, so after a refresh the pre-refresh meta won forever and the
- * viewer stayed frozen on old state until they themselves reloaded. `rev` is
- * kept only to break ties inside a single millisecond.
+ * Only ever compares metas carrying one user's key - i.e. stamps from a single
+ * machine's clock - so cross-device clock skew never enters into it.
+ */
+function newerThan(a: PresenceState, b: PresenceState): boolean {
+  const [aAt, aRev] = [a.at ?? 0, a.rev ?? 0];
+  const [bAt, bRev] = [b.at ?? 0, b.rev ?? 0];
+  return aAt !== bAt ? aAt > bAt : aRev > bRev;
+}
+
+/**
+ * The current meta out of a set for one presence key.
+ *
+ * A payload routinely carries more than one: re-tracking - how a call-state
+ * change or a host handover is published - is delivered as the new meta joining
+ * alongside the superseded one leaving.
  */
 function currentMeta(entries: PresenceState[] | undefined): PresenceState | undefined {
   if (!entries?.length) return undefined;
-  const rank = (e: PresenceState | undefined) => [e?.at ?? 0, e?.rev ?? 0] as const;
-  return entries.reduce((newest, entry) => {
-    const [entryAt, entryRev] = rank(entry);
-    const [newestAt, newestRev] = rank(newest);
-    if (entryAt !== newestAt) return entryAt > newestAt ? entry : newest;
-    return entryRev >= newestRev ? entry : newest;
-  });
+  return entries.reduce((newest, entry) => (newerThan(entry, newest) ? entry : newest));
 }
 
 /** Every broadcast payload carries the sender's identity so the UI can attribute it. */
@@ -146,7 +150,7 @@ interface BroadcastEnvelope {
  */
 export function createRealtimeChannel(roomCode: string, user: ChannelUser): RealtimeChannel {
   const supabase = createClient();
-  // Sticky across reloads — host election reads this, and a fresh timestamp on
+  // Sticky across reloads - host election reads this, and a fresh timestamp on
   // every mount meant refreshing the page cost you the host role.
   const joinedAt = getRoomJoinedAt(roomCode);
   const topic = `room:${roomCode}`;
@@ -179,7 +183,7 @@ export function createRealtimeChannel(roomCode: string, user: ChannelUser): Real
   let rev = 0;
   /**
    * Publish our presence, stamped so receivers can tell it from every stale meta
-   * still sitting on our key — including ones written before the last reload.
+   * still sitting on our key - including ones written before the last reload.
    * See currentMeta() for why the wall-clock stamp is what does the work.
    */
   const trackSelf = () => {
@@ -195,20 +199,35 @@ export function createRealtimeChannel(roomCode: string, user: ChannelUser): Real
     joinedAt,
     rev: 0,
     at: 0, // replaced by trackSelf() before this is ever published
-    // Both survive a reload for the same reason joinedAt does — a host who was
+    // Both survive a reload for the same reason joinedAt does - a host who was
     // handed the role, and the lock they set, must come back as they left.
     hostSeq: getRoomHostSeq(roomCode),
     hostOnly: getRoomHostOnly(roomCode),
   };
 
   // ─── Presence → connected-user list ──────────────────────────────────────
+  /**
+   * Who is in the room, keyed by presence key, built from join/leave events.
+   *
+   * `channel.presenceState()` cannot be used for this, because it never lets
+   * anyone go. realtime-js's presence adapter renames `phx_ref` →
+   * `presence_ref` *in place* on the live state every time it hands metas to a
+   * join or leave listener, while the Phoenix code underneath removes departing
+   * metas by matching that same `phx_ref`. So the first event a key ever emits
+   * strips the one field every later removal needs, and from then on nothing
+   * can be evicted from that key: someone who closed the tab stayed in the
+   * roster - still listed, still holding a call tile - until the channel was
+   * re-subscribed, which only a page reload did.
+   *
+   * The event payloads themselves are intact, so the roster is assembled from
+   * those and the library's own state is never read.
+   */
+  const roster = new Map<string, PresenceState>();
+
   const emitPresence = () => {
     if (!presenceHandler) return;
-    const state = channel.presenceState<PresenceState>();
     const now = new Date().toISOString();
-    const users: PresenceUser[] = Object.values(state)
-      .map((entries) => currentMeta(entries))
-      .filter((p): p is PresenceState => Boolean(p))
+    const users: PresenceUser[] = Array.from(roster.values())
       .map((p) => ({
         userId: p.userId,
         username: p.username,
@@ -221,14 +240,35 @@ export function createRealtimeChannel(roomCode: string, user: ChannelUser): Real
         ...callFlagsOf(p),
       }))
       // joinedAt first; userId tiebreak so every client derives the same order
-      // (host election picks the first entry — it must be deterministic).
+      // (host election picks the first entry - it must be deterministic).
       .sort((a, b) => a.joinedAt.localeCompare(b.joinedAt) || a.userId.localeCompare(b.userId));
     presenceHandler(users);
   };
 
+  channel.on<PresenceState>('presence', { event: 'join' }, ({ key, newPresences }) => {
+    const arrival = currentMeta(newPresences);
+    if (!arrival) return;
+    const held = roster.get(key);
+    if (!held || newerThan(arrival, held)) roster.set(key, arrival);
+  });
+
+  channel.on<PresenceState>('presence', { event: 'leave' }, ({ key, leftPresences }) => {
+    const held = roster.get(key);
+    if (!held) return;
+    const departed = currentMeta(leftPresences);
+    if (!departed) return;
+    // A leave carrying something older than what we hold is a superseded meta
+    // being cleaned up after a re-track - Phoenix publishes those as a leave and
+    // a join in one diff, joins applied first - so the user is still here. Same
+    // for someone who reloaded: their dead socket's leave can land after their
+    // new one's join, and dropping them on it would empty a seat now occupied.
+    if (newerThan(held, departed)) return;
+    roster.delete(key);
+  });
+
+  // Phoenix fires sync once it has applied a full state or a diff, so a single
+  // emit here covers however many joins and leaves that diff carried.
   channel.on('presence', { event: 'sync' }, emitPresence);
-  channel.on('presence', { event: 'join' }, emitPresence);
-  channel.on('presence', { event: 'leave' }, emitPresence);
 
   // ─── Broadcast → sync events ──────────────────────────────────────────────
   // Supabase requires one listener per event name; we bind lazily the first

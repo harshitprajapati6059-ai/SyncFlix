@@ -5,7 +5,7 @@
 
 /**
  * Formats seconds into HH:MM:SS or MM:SS display string.
- * Uses integer math only — no Date or Intl objects.
+ * Uses integer math only - no Date or Intl objects.
  */
 export function formatPlaybackTime(seconds: number): string {
   const s = Math.max(0, Math.floor(seconds));

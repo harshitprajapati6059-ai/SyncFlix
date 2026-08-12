@@ -1,10 +1,10 @@
 /**
- * Extension bridge — the page side of the website ⇄ extension protocol.
+ * Extension bridge - the page side of the website ⇄ extension protocol.
  *
  * The extension's bridge content script listens on this same window. Messages
  * are tagged by direction: we send `syncflix-page`, the extension sends
  * `syncflix-ext`. The extension-side mirror of this protocol lives in
- * website/extension/src/messages.ts — keep the two in sync.
+ * website/extension/src/messages.ts - keep the two in sync.
  *
  * Flow:
  *   - We post EXTENSION_PING until the extension answers EXTENSION_HELLO.
@@ -24,8 +24,24 @@ const PING_INTERVAL_MS = 2000;
 interface WindowEnvelope {
   source: string;
   v: number;
-  type: 'EXTENSION_PING' | 'EXTENSION_HELLO' | 'EXTENSION_STATE' | 'SYNC_EVENT' | 'HOST_VIDEO';
+  type:
+    | 'EXTENSION_PING'
+    | 'EXTENSION_HELLO'
+    | 'EXTENSION_STATE'
+    | 'SYNC_EVENT'
+    | 'HOST_VIDEO'
+    | 'ROOM_INFO'
+    | 'OPEN_SIDEBAR'
+    | 'CLOSE_SIDEBAR';
   payload?: unknown;
+}
+
+/** Who we are and which room, so the extension can open the sidebar itself. */
+export interface RoomInfoForExtension {
+  code: string;
+  userId: string;
+  username: string;
+  role: 'host' | 'viewer';
 }
 
 function post(type: WindowEnvelope['type'], payload?: unknown): void {
@@ -47,6 +63,28 @@ export function sendHostVideoToExtension(url: string | null): void {
   post('HOST_VIDEO', { url });
 }
 
+/**
+ * Tell the extension which room this tab is in and who it is.
+ *
+ * The extension persists it, which is what lets the sidebar be opened from a
+ * streaming page long after this tab is gone - and what supplies the identity
+ * the sidebar frame runs under, since Chrome partitions storage for a
+ * third-party frame and it cannot read this origin's own sessionStorage.
+ */
+export function sendRoomInfoToExtension(info: RoomInfoForExtension): void {
+  post('ROOM_INFO', info);
+}
+
+/** Ask the extension to dock the room into the streaming tab. */
+export function openExtensionSidebar(): void {
+  post('OPEN_SIDEBAR');
+}
+
+/** Ask the extension to tear the sidebar down and hand the room back. */
+export function closeExtensionSidebar(): void {
+  post('CLOSE_SIDEBAR');
+}
+
 export interface ExtensionBridgeHandlers {
   /** Extension status changed (installed / video attached / lost). */
   onStateChange: (state: ExtensionState) => void;
@@ -63,6 +101,24 @@ export function connectExtensionBridge(handlers: ExtensionBridgeHandlers): () =>
 
   let helloReceived = false;
 
+  /**
+   * The last full picture the extension gave us.
+   *
+   * Two kinds of message arrive without the sidebar fields: the HELLO
+   * handshake, and the "my port dropped" notice the content script sends when
+   * Chrome recycles the extension's service worker. Neither one is evidence
+   * that the sidebar went away - the docked panel lives in the streaming page
+   * and outlives the worker entirely - so an absent field means *unknown* and
+   * carries the last known value forward. Reading it as `false` is what used to
+   * hand the room back to a tab mid-handover, dropping the call with it.
+   */
+  let last: ExtensionState | null = null;
+
+  const emit = (state: ExtensionState) => {
+    last = state;
+    handlers.onStateChange(state);
+  };
+
   const onMessage = (event: MessageEvent) => {
     if (event.source !== window) return;
     const data = event.data as WindowEnvelope | undefined;
@@ -71,12 +127,14 @@ export function connectExtensionBridge(handlers: ExtensionBridgeHandlers): () =>
     if (data.type === 'EXTENSION_HELLO') {
       helloReceived = true;
       const { version } = (data.payload ?? {}) as { version?: string };
-      handlers.onStateChange({
+      emit({
         status: 'waiting',
         platform: null,
-        version: version ?? null,
+        version: version ?? last?.version ?? null,
         videoId: null,
         videoUrl: null,
+        sidebarAvailable: last?.sidebarAvailable ?? false,
+        sidebarActive: last?.sidebarActive ?? false,
       });
     } else if (data.type === 'EXTENSION_STATE') {
       const state = (data.payload ?? {}) as {
@@ -85,13 +143,17 @@ export function connectExtensionBridge(handlers: ExtensionBridgeHandlers): () =>
         version?: string;
         videoId?: string | null;
         videoUrl?: string | null;
+        sidebarAvailable?: boolean;
+        sidebarActive?: boolean;
       };
-      handlers.onStateChange({
+      emit({
         status: state.status ?? 'waiting',
         platform: state.platform ?? null,
-        version: state.version || null,
+        version: state.version || last?.version || null,
         videoId: state.videoId ?? null,
         videoUrl: state.videoUrl ?? null,
+        sidebarAvailable: state.sidebarAvailable ?? last?.sidebarAvailable ?? false,
+        sidebarActive: state.sidebarActive ?? last?.sidebarActive ?? false,
       });
     } else if (data.type === 'SYNC_EVENT') {
       const { event: syncEvent, payload } = (data.payload ?? {}) as {

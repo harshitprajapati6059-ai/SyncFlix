@@ -1,12 +1,12 @@
 /**
- * Netflix main-world script — the playback-control arm of the Netflix adapter.
+ * Netflix main-world script - the playback-control arm of the Netflix adapter.
  *
  * Runs in the page's MAIN world (manifest `"world": "MAIN"`), where Netflix's
  * internal player API lives; the isolated-world adapter can't touch it, and
  * driving the <video> element directly fights Netflix's own state machine
  * (currentTime writes stall it, play()/pause() get reverted a beat later). The
  * adapter posts a NETFLIX_CMD window message and this script performs the
- * action via `netflix.appContext.state.playerApp.getAPI().videoPlayer` — the
+ * action via `netflix.appContext.state.playerApp.getAPI().videoPlayer` - the
  * same route Netflix's own controls use, so the element still fires normal
  * play/pause/seeking/seeked events and the engine's echo suppression keeps
  * working.
@@ -77,7 +77,7 @@ window.addEventListener('message', (event: MessageEvent) => {
       return;
     }
   } catch {
-    // Netflix shipped a new API shape — fall through to the raw element.
+    // Netflix shipped a new API shape - fall through to the raw element.
   }
   fallback(command);
 });

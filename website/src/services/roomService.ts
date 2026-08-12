@@ -1,10 +1,10 @@
 /**
- * Room service — room creation and join-time validation.
+ * Room service - room creation and join-time validation.
  *
  * There is no database. A room is an ephemeral Supabase Realtime channel that
  * exists only while at least one person is connected to it. Consequently:
  *
- *   - createRoom() does no network I/O — it just mints a unique code. The room
+ *   - createRoom() does no network I/O - it just mints a unique code. The room
  *     "comes into existence" when the host connects to the channel on the room
  *     page and tracks their presence.
  *
@@ -22,7 +22,7 @@ import { generateRoomCode } from '@/utils/roomCode';
 const PRESENCE_PROBE_TIMEOUT_MS = 3500;
 
 /**
- * Creates a new room by minting a unique code. No I/O — the room becomes real
+ * Creates a new room by minting a unique code. No I/O - the room becomes real
  * when the host connects to the channel and tracks presence on the room page.
  */
 export async function createRoom(hostId: string): Promise<Room> {
@@ -46,7 +46,7 @@ export async function createRoom(hostId: string): Promise<Room> {
 export async function getRoomByCode(code: string): Promise<Room | null> {
   const supabase = createClient();
   const channel = supabase.channel(`room:${code}`, {
-    // No presence key needed — this is a passive probe; we never track ourselves.
+    // No presence key needed - this is a passive probe; we never track ourselves.
     config: { broadcast: { self: false } },
   });
 

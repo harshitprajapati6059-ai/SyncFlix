@@ -1,4 +1,4 @@
-// Globe — Originkit
+// Globe - Originkit
 // Using component defaults.
 
 "use client";
@@ -858,7 +858,7 @@ export default function Globe({
             }
         };
         // The globe idles at rotationSpeed !== 0, so without this it keeps a
-        // rAF and a WebGL draw running for the entire page — including while
+        // rAF and a WebGL draw running for the entire page - including while
         // the user is several sections away. On mobile that competes with
         // scrolling for the same GPU.
         let onScreen = true;

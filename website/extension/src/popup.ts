@@ -1,5 +1,5 @@
 /**
- * Popup — read-only status display. The website is the control surface;
+ * Popup - read-only status display. The website is the control surface;
  * the popup only answers "is the extension seeing a video right now?".
  */
 
@@ -22,7 +22,7 @@ function render(state: ExtensionStatePayload | undefined): void {
   }
   status.textContent = state.status === 'connected' ? 'connected' : 'waiting for video';
   card.className = `status-card anim ${state.status}`;
-  platform.textContent = state.platform ?? '—';
+  platform.textContent = state.platform ?? '-';
   version.textContent = state.version;
 
   // The two halves of the chain, so a machine that "doesn't sync" can be
@@ -33,7 +33,20 @@ function render(state: ExtensionStatePayload | undefined): void {
   playerTabs.textContent = state.playerTabs > 0 ? `${state.playerTabs} connected` : 'none open';
   playerTabs.className = `node-value ${state.playerTabs > 0 ? 'connected' : 'waiting'}`;
 
-  // "Open video" — jump this machine to the room host's video. Shown whenever
+  // "Open sidebar" - dock the room into the streaming tab. Only offered when
+  // there is both a room to open and a page able to host it; the popup closes
+  // itself afterwards, since the thing it just did is the thing to look at.
+  const sidebarRow = document.getElementById('sidebarRow')!;
+  const sidebarBtn = document.getElementById('openSidebar') as HTMLButtonElement;
+  const canDock = state.roomKnown && state.sidebarAvailable && !state.sidebarActive;
+  sidebarRow.style.display = canDock ? '' : 'none';
+  if (canDock) {
+    sidebarBtn.onclick = () => {
+      chrome.runtime.sendMessage({ type: 'OPEN_SIDEBAR' }, () => window.close());
+    };
+  }
+
+  // "Open video" - jump this machine to the room host's video. Shown whenever
   // the page has reported one and we're not already watching it.
   const openRow = document.getElementById('openVideoRow')!;
   const openLink = document.getElementById('openVideo') as HTMLAnchorElement;
@@ -51,7 +64,7 @@ function render(state: ExtensionStatePayload | undefined): void {
   intro();
 }
 
-// Entrance choreography — runs once, after the first render has real values so
+// Entrance choreography - runs once, after the first render has real values so
 // nothing visibly re-flows mid-animation. The popup document dies when it
 // closes, so no teardown is needed.
 let played = false;

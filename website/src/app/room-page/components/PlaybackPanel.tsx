@@ -38,7 +38,10 @@ export default function PlaybackPanel() {
     : 0;
 
   return (
-    <div className="flex-1 flex flex-col p-4 sm:p-5 gap-4 sm:gap-5 overflow-auto scrollbar-thin">
+    // Deliberately not a scroll container: the room's left column scrolls as a
+    // whole, so that the player and the cards above it scroll with these rather
+    // than pinning them off screen. See RoomLayout.
+    <div className="flex flex-col p-4 sm:p-5 gap-4 sm:gap-5">
       {/* Section header */}
       <div className="flex items-center justify-between flex-wrap gap-2">
         <h2 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
@@ -57,7 +60,7 @@ export default function PlaybackPanel() {
         <div className="flex items-center justify-between flex-wrap gap-2 px-4 py-3 rounded-xl border bg-[var(--status-warning-bg)] border-[var(--status-warning)]/20">
           <div className="flex items-center gap-2 text-xs font-semibold text-[var(--status-warning)]">
             <AlertTriangle size={14} className="shrink-0" />
-            You&apos;re watching a different video than the host — sync is paused
+            You&apos;re watching a different video than the host - sync is paused
           </div>
           {hostVideo?.videoUrl && (
             <a
@@ -268,7 +271,7 @@ export default function PlaybackPanel() {
           <div className="flex justify-between items-center text-xs">
             <span className="text-muted-foreground">Room ID</span>
             <code className="font-mono-data text-foreground text-[11px] bg-muted px-1.5 py-0.5 rounded">
-              {room?.id?.slice(0, 16) ?? '—'}
+              {room?.id?.slice(0, 16) ?? '-'}
             </code>
           </div>
           <div className="flex justify-between items-center text-xs">

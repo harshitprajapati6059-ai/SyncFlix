@@ -71,4 +71,26 @@ export const netflixAdapter: PlatformAdapter = {
   // wiped (no correction) or sticks (permanent drift). Drift is corrected by
   // seeking instead.
   canNudgeRate: false,
+
+  // The player view is pinned to the viewport and its <video> is sized in
+  // pixels, so neither notices the document getting narrower on its own - the
+  // picture would keep its old width and lose its right-hand edge behind the
+  // sidebar. Re-pinning both to the box they now have puts the whole frame back
+  // on screen, letterboxed by `contain` rather than cropped.
+  dockedCss: `
+    .watch-video,
+    .watch-video--player-view,
+    .nfp {
+      width: 100% !important;
+      left: 0 !important;
+      right: 0 !important;
+    }
+    .watch-video video {
+      width: 100% !important;
+      height: 100% !important;
+      left: 0 !important;
+      top: 0 !important;
+      object-fit: contain !important;
+    }
+  `,
 };

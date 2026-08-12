@@ -6,7 +6,7 @@ interface SyncLogoProps {
 }
 
 /**
- * SyncFlix logo mark — two offset play triangles representing sync.
+ * SyncFlix logo mark - two offset play triangles representing sync.
  * Pure SVG, no external assets required.
  */
 export default function SyncLogo({ size = 40, className = '' }: SyncLogoProps) {
@@ -21,9 +21,9 @@ export default function SyncLogo({ size = 40, className = '' }: SyncLogoProps) {
       aria-label="SyncFlix logo"
       role="img"
     >
-      {/* Left triangle — primary */}
+      {/* Left triangle - primary */}
       <polygon points="4,8 4,32 22,20" fill="var(--primary)" opacity="1" />
-      {/* Right triangle — ghost/echo */}
+      {/* Right triangle - ghost/echo */}
       <polygon points="14,8 14,32 32,20" fill="var(--primary)" opacity="0.35" />
       {/* Sync connector arc */}
       <path

@@ -1,8 +1,8 @@
 /**
  * Prime Video adapter.
  *
- * Prime Video is served from two families of host — primevideo.com and the
- * regional Amazon storefronts (/gp/video/...) — running the same web player
+ * Prime Video is served from two families of host - primevideo.com and the
+ * regional Amazon storefronts (/gp/video/...) - running the same web player
  * ("atvwebplayersdk"). Platform quirks:
  *   - No navigation event, and playback often opens as an overlay without a URL
  *     change at all, so the engine's 1 s poll is the real navigation detector.
@@ -10,7 +10,7 @@
  *   - Detail pages autoplay muted trailers in their own <video>. Only elements
  *     inside the web player's container are ever adopted, or the room would
  *     sync against a trailer.
- *   - The ad tier plays ads on the same element under a different timeline —
+ *   - The ad tier plays ads on the same element under a different timeline -
  *     see `isAdPlaying`.
  *
  * Unlike Netflix, the element itself can be driven directly: currentTime writes

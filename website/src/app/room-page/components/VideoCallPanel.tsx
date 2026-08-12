@@ -3,17 +3,20 @@
 import React from 'react';
 import { Video, PhoneCall, Maximize2, Minimize2 } from 'lucide-react';
 import { useRoom } from '@/context/RoomContext';
+import { useMediaQuery } from '@/hooks/useMediaQuery';
 import type { CallMediaError } from '@/types/room';
-import { VideoTileGrid, CallControls } from './VideoCallTiles';
+import { CallControls } from './VideoCallTiles';
+import CallStage from './CallStage';
+import MobileCallStage from './MobileCallStage';
 
 const MEDIA_ERROR_TEXT: Record<CallMediaError, string> = {
   denied:
-    "Camera/mic access was denied — you can see and hear everyone, but they can't see or hear you.",
+    "Camera/mic access was denied - you can see and hear everyone, but they can't see or hear you.",
   // Phones opening a dev server by LAN IP land here. No permission prompt will
   // ever appear, so pointing at browser settings would send them in circles.
   insecure:
     'Camera and mic need a secure connection. Open this room over https (or on localhost) to be seen and heard.',
-  unavailable: 'No camera or mic found — you can still see and hear everyone else.',
+  unavailable: 'No camera or mic found - you can still see and hear everyone else.',
 };
 
 interface VideoCallPanelProps {
@@ -25,12 +28,20 @@ interface VideoCallPanelProps {
 
 export default function VideoCallPanel({ maximized, onToggleMaximize }: VideoCallPanelProps) {
   const { users, currentUser, videoCallState, joinCall } = useRoom();
+  // Matches Tailwind's md breakpoint - below it the video tab *is* the screen,
+  // which is a different surface to a 320px rail, not a narrower one.
+  const isPhoneWidth = useMediaQuery('(max-width: 767px)');
 
   const inCallUsers = users.filter((u) => u.inCall && u.userId !== currentUser?.userId);
   const inCallCount = inCallUsers.length + (videoCallState.inCall ? 1 : 0);
   // Nothing to maximise until you're actually on the call, and the phone layout
   // already gives the video tab the whole screen.
   const canMaximize = Boolean(onToggleMaximize) && videoCallState.inCall;
+
+  // On a phone an active call drops the panel chrome entirely: no section
+  // header, no scroll container, controls floating over the video. See
+  // MobileCallStage for the layout it picks from the headcount.
+  if (isPhoneWidth && videoCallState.inCall) return <MobileCallStage />;
 
   return (
     <div className="flex flex-col h-full overflow-hidden">
@@ -61,8 +72,11 @@ export default function VideoCallPanel({ maximized, onToggleMaximize }: VideoCal
         </div>
       </div>
 
-      {/* Tiles / empty state */}
-      <div className="flex-1 overflow-y-auto scrollbar-thin">
+      {/* Tiles / empty state.
+          The stage sizes itself to this box rather than scrolling inside it -
+          it is the whole point of the layout that everyone is visible at once -
+          so the overflow stays here and the height is pinned. */}
+      <div className="flex-1 min-h-0 overflow-hidden">
         {!videoCallState.inCall ? (
           <div className="flex flex-col items-center justify-center h-full gap-3 text-center px-6">
             <Video size={28} className="text-muted-foreground opacity-40" />
@@ -85,7 +99,7 @@ export default function VideoCallPanel({ maximized, onToggleMaximize }: VideoCal
             )}
           </div>
         ) : (
-          <VideoTileGrid variant={maximized ? 'stage' : 'panel'} />
+          <CallStage immersive={maximized} />
         )}
       </div>
 

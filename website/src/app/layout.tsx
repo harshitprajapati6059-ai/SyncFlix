@@ -40,9 +40,23 @@ export default function RootLayout({
 }: Readonly<{
   children: React.ReactNode;
 }>) {
+  // Browser extensions stamp attributes on html and body before React
+  // hydrates, which reads as a mismatch. suppressHydrationWarning is scoped to
+  // the element it sits on, so real mismatches inside it still surface.
   return (
-    <html lang="en" className={`${geistSans.variable} ${geistMono.variable} dark`}>
-      <body className={geistSans.className}>
+    <html
+      lang="en"
+      className={`${geistSans.variable} ${geistMono.variable} dark`}
+      suppressHydrationWarning
+    >
+      <head>
+        {/* Every emoji in the app is an Apple PNG from this host. Opening the
+            connection during page load means the first one costs an image
+            rather than an image plus a DNS lookup and a TLS handshake. */}
+        <link rel="preconnect" href="https://cdn.jsdelivr.net" crossOrigin="anonymous" />
+        <link rel="dns-prefetch" href="https://cdn.jsdelivr.net" />
+      </head>
+      <body className={geistSans.className} suppressHydrationWarning>
         {children}
         <Toaster
           position="bottom-right"

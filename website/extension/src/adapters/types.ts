@@ -1,5 +1,5 @@
 /**
- * Platform adapter contract — one implementation per streaming platform
+ * Platform adapter contract - one implementation per streaming platform
  * (project rule). The adapter's only job is platform-specific knowledge:
  * where the <video> element lives and how the site signals SPA navigation.
  * All sync logic lives in the shared engine (player.ts) and operates on the
@@ -19,7 +19,7 @@ export interface PlatformAdapter {
   platform: string;
   /**
    * True if this adapter owns the given hostname. Host knowledge belongs to the
-   * adapter, so adding a platform means adding one file plus a manifest entry —
+   * adapter, so adding a platform means adding one file plus a manifest entry -
    * the engine never learns any platform's domains.
    */
   matches(hostname: string): boolean;
@@ -41,14 +41,14 @@ export interface PlatformAdapter {
    * <video> element's currentTime is written directly and must be seeked
    * through their own player API instead. When absent, the engine seeks the
    * element directly. The override MUST still cause normal seeking/seeked
-   * events on the element — the engine's echo suppression relies on them.
+   * events on the element - the engine's echo suppression relies on them.
    */
   seek?(seconds: number): void;
   /**
    * Platform-specific play/pause overrides, for players that keep their own
    * playback state machine (Netflix). Calling play()/pause() on the element
    * behind such a player's back makes it revert the change a beat later, which
-   * the engine sees as a user action and broadcasts — a pause/play storm.
+   * the engine sees as a user action and broadcasts - a pause/play storm.
    * When absent, the engine drives the element directly.
    */
   play?(): void;
@@ -65,4 +65,16 @@ export interface PlatformAdapter {
    * content resumes. Omit on ad-free platforms.
    */
   isAdPlaying?(): boolean;
+  /**
+   * Extra CSS applied while the sidebar is docked, scoped by the sidebar's
+   * `html.syncflix-docked` class.
+   *
+   * Narrowing <html> reflows any player laid out in CSS, which is most of them.
+   * A player that instead computes its size in JS from the window keeps its old
+   * pixel width - `window.innerWidth` doesn't change when the document does -
+   * and ends up cropped by the page's new right edge. This is where a platform
+   * says how to pin its player back to the box it actually has. Omit where the
+   * plain reflow is enough.
+   */
+  dockedCss?: string;
 }

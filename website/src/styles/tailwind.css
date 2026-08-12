@@ -70,7 +70,7 @@
 /**
  * A call reaction drifting up the tiles and fading out. The horizontal sway is
  * what stops a burst of the same emoji reading as a straight column, and the
- * duration must stay in step with REACTION_LIFETIME_MS in RoomContext — the
+ * duration must stay in step with REACTION_LIFETIME_MS in RoomContext - the
  * animation is what the timer is clearing up after.
  */
 @keyframes syncflix-reaction-float {
@@ -148,6 +148,15 @@
   .scrollbar-thin::-webkit-scrollbar-thumb {
     background-color: var(--border);
     border-radius: 2px;
+  }
+
+  /* For strips that are scrolled by dragging them, where a bar is only clutter. */
+  .scrollbar-none {
+    scrollbar-width: none;
+  }
+
+  .scrollbar-none::-webkit-scrollbar {
+    display: none;
   }
 
   .pulse-dot {

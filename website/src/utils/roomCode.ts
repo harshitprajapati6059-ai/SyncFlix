@@ -7,7 +7,7 @@ const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // Removed ambiguous chars:
 
 /**
  * Generates a random 6-character room code.
- * Format: [A-Z2-9]{6} — e.g. "AB12CD", "X7P91Q"
+ * Format: [A-Z2-9]{6} - e.g. "AB12CD", "X7P91Q"
  */
 export function generateRoomCode(): string {
   let code = '';
@@ -19,7 +19,7 @@ export function generateRoomCode(): string {
 
 /**
  * Validates a room code format (client-side only).
- * Does not check if the room exists — use the room service for that.
+ * Does not check if the room exists - use the room service for that.
  */
 export function isValidRoomCodeFormat(code: string): boolean {
   return /^[A-Z2-9]{6}$/.test(code.toUpperCase().trim());
@@ -36,7 +36,7 @@ export function normalizeRoomCode(input: string): string {
 }
 
 /**
- * Builds the shareable invite URL for a room — the SyncFlix equivalent of a
+ * Builds the shareable invite URL for a room - the SyncFlix equivalent of a
  * Google Meet link. Opening it lands on the join screen with the code already
  * filled in, so the guest only picks a display name.
  *

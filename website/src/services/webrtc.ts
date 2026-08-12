@@ -1,5 +1,5 @@
 /**
- * WebRTC call manager — mesh video/audio calls between room participants.
+ * WebRTC call manager - mesh video/audio calls between room participants.
  *
  * Media never touches our servers: peers connect directly (or via STUN/TURN for
  * NAT traversal), and signaling (SDP offers/answers, ICE candidates) piggybacks
@@ -19,7 +19,7 @@
  *  2. Fixed transceivers. Every connection is built with exactly one audio and
  *     one video transceiver up front, in the same order, whether or not we have
  *     a camera. Tracks are swapped in with replaceTrack. Turning the camera on
- *     mid-call therefore needs no renegotiation at all — which is what used to
+ *     mid-call therefore needs no renegotiation at all - which is what used to
  *     produce "one person can see the other but not vice versa".
  *
  *  3. Nothing is dropped. Incoming signals are handled through a per-peer
@@ -40,45 +40,249 @@
  *     on "Connecting…" forever.
  */
 
+import { installMediaDiagnostics } from './mediaDiagnostics';
 import type { RealtimeChannel } from './realtimeService';
-import type { CallMediaError, PeerConnectionStatus, WebrtcSignalPayload } from '@/types/room';
+import type {
+  CallMediaError,
+  PeerConnectionStatus,
+  ScreenShareBlocker,
+  WebrtcSignalPayload,
+} from '@/types/room';
+
+/**
+ * The frame size to ask the camera for, in the orientation the device is held.
+ *
+ * A phone in portrait sees a 9:16 scene. Asking it for 640×360 doesn't letterbox
+ * that - the browser crops the sensor down to a landscape strip, so the top and
+ * bottom of the person are gone before the frame ever reaches the wire and no
+ * amount of work on the receiving end can put them back. Swapping the two on a
+ * portrait handset spends the same pixel budget on the shape the camera actually
+ * sees; tiles pillarbox it on arrival (see VideoCallTiles).
+ *
+ * Gated on a coarse pointer so a tall/narrow desktop window - which is still
+ * pointing a landscape webcam at you - keeps the landscape capture.
+ */
+function captureSize(): { width: number; height: number } {
+  const portrait =
+    typeof window !== 'undefined' &&
+    window.matchMedia?.('(orientation: portrait) and (pointer: coarse)').matches === true;
+  return portrait ? { width: 360, height: 640 } : { width: 640, height: 360 };
+}
+
+/** A phone or tablet: no hovering pointer, a camera on each face. */
+function hasCoarsePointer(): boolean {
+  return typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches === true;
+}
 
 /**
  * Phones default to capturing at far higher resolution than a mesh call can
- * afford — every participant receives a copy of it, over mobile upload. Asking
- * for 640×360/24fps keeps a tile sharp while leaving the link headroom, and
- * `ideal` (not `exact`) means a device that can't do it still gets a stream
- * rather than an OverconstrainedError.
+ * afford - every participant receives a copy of it, over mobile upload. Asking
+ * for 640×360/24fps (or its portrait transpose) keeps a tile sharp while leaving
+ * the link headroom, and `ideal` (not `exact`) means a device that can't do it
+ * still gets a stream rather than an OverconstrainedError.
+ *
+ * `aspectRatio` is what actually makes the portrait transpose stick. A camera's
+ * native formats are all landscape, so a request for 360×640 by width and height
+ * alone is scored against 640×480, 1280×720 and the rest, and the browser
+ * happily answers a portrait request with the landscape format it considers
+ * nearest - which is how a phone held upright ended up sending a 16:9 frame.
+ * aspectRatio is the one constraint both Chrome and Safari satisfy by cropping
+ * the sensor rather than by picking a format, so asking for 9:16 gets 9:16.
  */
-const videoConstraints = (facing: 'user' | 'environment'): MediaTrackConstraints => ({
-  facingMode: facing,
-  width: { ideal: 640 },
-  height: { ideal: 360 },
-  frameRate: { ideal: 24, max: 30 },
-});
+const videoConstraints = (target: {
+  /** A camera picked from the device list - see switchCamera. */
+  deviceId?: string | null;
+  /** Which way the camera faces, the only handle a phone offers before its
+   *  device list is readable (labels and ids stay blank until permission). */
+  facing: 'user' | 'environment';
+}): MediaTrackConstraints => {
+  const { width, height } = captureSize();
+  return {
+    // Never both: an exact device that happens to face the other way would
+    // fail the facingMode constraint and take the whole request with it.
+    ...(target.deviceId ? { deviceId: { exact: target.deviceId } } : { facingMode: target.facing }),
+    width: { ideal: width },
+    height: { ideal: height },
+    aspectRatio: { ideal: width / height },
+    frameRate: { ideal: 24, max: 30 },
+  };
+};
 
 /**
- * Explicit rather than left to the browser: on a phone held in the hand, the
- * speaker feeds straight back into the mic, and echo cancellation is the
- * difference between a usable call and howling feedback.
+ * What a live track is actually sending, reshaped for the orientation the phone
+ * is now held in. Only the shape moves - the device and the facing stay put, so
+ * this can be applied to the track in place rather than reopening the camera.
  */
-const AUDIO_CONSTRAINTS: MediaTrackConstraints = {
-  echoCancellation: true,
-  noiseSuppression: true,
-  autoGainControl: true,
+const reshapeConstraints = (): MediaTrackConstraints => {
+  const { width, height } = captureSize();
+  return {
+    width: { ideal: width },
+    height: { ideal: height },
+    aspectRatio: { ideal: width / height },
+  };
 };
+
+/**
+ * Joining a call must not touch how loud anything else on the machine is.
+ *
+ * Left alone, it does - dramatically. An operating system treats a *phone call*
+ * as more important than whatever else is playing and quietens the rest to make
+ * room for it, which is a fine instinct for a work call and exactly wrong for a
+ * watch party, where the thing being quietened is the film everyone came for.
+ * Three separate mechanisms do it, and none of them is a WebRTC setting, which
+ * is why tuning the constraints alone never fixed it:
+ *
+ *  1. Windows communications ducking. Windows attenuates every other stream on
+ *     the machine - by 80% under the default setting - for as long as an app
+ *     holds a stream it considers a communications stream. Chrome asks for one
+ *     when its voice-processing pipeline is engaged, so all three processors
+ *     are off below.
+ *
+ *  2. The communications *endpoint*. Chrome routing capture through the
+ *     `default`/`communications` pseudo-devices lands on whatever Windows has
+ *     nominated for phone calls, which re-arms the same ducking even with the
+ *     processors off. Naming a real device explicitly opens it as an ordinary
+ *     multimedia capture instead - see pinDedicatedMic().
+ *
+ *  3. Bluetooth profile switching. A Bluetooth headset can play stereo (A2DP)
+ *     or carry a microphone (HFP), never both. Opening its mic drags the whole
+ *     device to hands-free - mono, ~16 kHz - so the film goes muffled and quiet
+ *     the moment the call connects and recovers the moment it ends. The only
+ *     escape is to not hold that mic open, so pinDedicatedMic() picks a
+ *     different input where one exists.
+ *
+ * None of this is offered as a choice. Everyone in a watch party wants the film
+ * at the volume they set it to, so this is simply how calls behave.
+ */
+
+/**
+ * The mic we ask for, with the voice pipeline off in all three of its parts.
+ *
+ * Beyond the ducking, off is what a call laid over a film wants anyway. Noise
+ * suppression hears the soundtrack as noise and gates it in and out around
+ * whoever is speaking; auto gain rides the mic level up through quiet scenes
+ * until room hiss is as loud as the voices; echo cancellation is tuned to
+ * subtract a phone call, not a film, and mangles it either way.
+ *
+ * `latency` and `channelCount` ask for a music-grade capture rather than a
+ * telephony-grade one. Both are advisory - Chrome largely ignores latency for
+ * capture, and a mono mic stays mono - but they are plain values, i.e. `ideal`,
+ * so neither can raise OverconstrainedError on a device that can't oblige.
+ *
+ * The cost, worth naming: with the film on loudspeakers, nothing now stops your
+ * mic sending everyone a second copy of it a beat behind their own. Headphones
+ * are the answer, and are what a watch party tends to be wearing anyway.
+ */
+// Neither `latency` nor `voiceIsolation` is listed by lib.dom's
+// MediaTrackConstraints, so both have to be named here to be passed at all.
+type AudioConstraints = MediaTrackConstraints & {
+  latency?: ConstrainDouble;
+  voiceIsolation?: ConstrainBoolean;
+};
+
+const AUDIO_CONSTRAINTS: AudioConstraints = {
+  echoCancellation: false,
+  noiseSuppression: false,
+  autoGainControl: false,
+  // A fourth processor, added to the platform after the three above: where the
+  // OS itself can isolate a voice, Chrome will let it. Today that means
+  // ChromeOS only, so on Windows this asks for nothing - it is here so that the
+  // day Windows joins the list, a watch party doesn't silently acquire a
+  // denoiser that treats the film as noise.
+  voiceIsolation: false,
+  latency: 0.02,
+  channelCount: 2,
+};
+
+/**
+ * Windows names a headset's hands-free endpoint distinctively enough to spot,
+ * across both the device list and a live track's label: "Headset (WH-1000XM4
+ * Hands-Free AG Audio)", "Headphones (Bluetooth)", and so on. Matching is
+ * deliberately narrow - a wired USB headset is not a problem and shouldn't be
+ * skipped over just for having "headset" in its name.
+ */
+const BLUETOOTH_MIC_HINTS = [
+  'hands-free',
+  'hands free',
+  'handsfree',
+  'ag audio',
+  'bluetooth',
+  'airpods',
+];
+
+function looksBluetooth(label: string): boolean {
+  const lower = label.toLowerCase();
+  return BLUETOOTH_MIC_HINTS.some((hint) => lower.includes(hint));
+}
+
+/**
+ * The groupId of the input Windows has nominated for phone calls, or null where
+ * the concept doesn't exist (every platform but Windows).
+ *
+ * Chrome surfaces that nomination as a `communications` pseudo-device sitting
+ * alongside the real ones and sharing a groupId with whichever real input it
+ * points at. That real input is the endpoint the OS builds its ducking around,
+ * so knowing which one it is lets pinDedicatedMic pick something else.
+ *
+ * groupId rather than the label: the pseudo-device's label is prefixed
+ * ("Communications - Microphone Array (…)") and the prefix is localised, so
+ * matching on it would work in English and quietly stop working elsewhere.
+ */
+function communicationsGroupId(devices: MediaDeviceInfo[]): string | null {
+  const pseudo = devices.find((d) => d.kind === 'audioinput' && d.deviceId === 'communications');
+  return pseudo?.groupId || null;
+}
+
+/**
+ * The input to open, given everything the browser will tell us about them.
+ *
+ * Two things are worth avoiding, worst first:
+ *
+ *  1. A Bluetooth headset's microphone, which drags the whole device out of
+ *     stereo and into hands-free for as long as it is held open. That one is
+ *     audible on its own, so it outranks the other.
+ *
+ *  2. The input Windows has nominated for communications - the endpoint the
+ *     OS's ducking is built around. Where the machine has a second input, take
+ *     it; reaching the nominated one under its own device id is not obviously
+ *     different, to the OS, from reaching it through `default`.
+ *
+ * Returns undefined when there is nothing better to move to: either the device
+ * list isn't readable yet (labels and groupIds stay blank until permission has
+ * been granted) or every input on the machine is a Bluetooth one, where a
+ * working call on a hands-free headset beats a silent one.
+ */
+function chooseMic(devices: MediaDeviceInfo[]): MediaDeviceInfo | undefined {
+  const commsGroup = communicationsGroupId(devices);
+  // Both pseudo-devices are the very indirection we're trying to get out of, so
+  // neither is ever a candidate.
+  const real = devices.filter(
+    (d) =>
+      d.kind === 'audioinput' &&
+      d.deviceId !== 'default' &&
+      d.deviceId !== 'communications' &&
+      d.label
+  );
+  const cost = (d: MediaDeviceInfo) =>
+    (looksBluetooth(d.label) ? 2 : 0) + (commsGroup && d.groupId === commsGroup ? 1 : 0);
+  const best = real.reduce<MediaDeviceInfo | undefined>(
+    (winner, d) => (!winner || cost(d) < cost(winner) ? d : winner),
+    undefined
+  );
+  return best && looksBluetooth(best.label) ? undefined : best;
+}
 
 /**
  * Why getUserMedia can't even be attempted, or null if it can.
  *
  * getUserMedia is gated on a secure context, so `navigator.mediaDevices` is
- * simply absent over plain http. Phones hit this constantly — opening a dev
- * server at http://192.168.x.x has no camera or mic — and the failure otherwise
+ * simply absent over plain http. Phones hit this constantly - opening a dev
+ * server at http://192.168.x.x has no camera or mic - and the failure otherwise
  * surfaces as a bare TypeError that reads exactly like a denied permission.
  */
 function mediaUnavailableReason(): CallMediaError | null {
   if (typeof navigator === 'undefined') return 'unavailable';
-  // Typed as always present, but genuinely absent outside a secure context —
+  // Typed as always present, but genuinely absent outside a secure context -
   // which is exactly the case this function exists to detect.
   const devices: MediaDevices | undefined = navigator.mediaDevices;
   if (typeof devices?.getUserMedia === 'function') return null;
@@ -88,7 +292,7 @@ function mediaUnavailableReason(): CallMediaError | null {
 
 /**
  * STUN alone cannot traverse symmetric NAT, which is common on mobile carriers
- * and corporate networks — those calls simply never connect without a relay.
+ * and corporate networks - those calls simply never connect without a relay.
  * OpenRelay is a free public TURN service (the project's cost goal rules out a
  * paid one by default); set NEXT_PUBLIC_TURN_* to point at your own if you'd
  * rather not depend on it.
@@ -141,9 +345,39 @@ const PREJOIN_BUFFER_MS = 20000;
  * would build a connection that the next presence sync immediately tears down.
  */
 const HELLO_GRACE_MS = 15000;
+/**
+ * How long someone may be missing from the presence roster before we tear their
+ * connection down.
+ *
+ * Presence is carried over the same websocket as everything else, and on a
+ * phone that websocket is not stable: a lift doorway, a handover between cell
+ * towers, the screen locking for a moment - each one can drop the connection
+ * and bring it back with a roster that momentarily doesn't list everybody.
+ * Acting on the first such frame killed live, healthy peer connections and made
+ * the call look like it was dropping people at random. A departure only counts
+ * once it has held for this long; an explicit `bye` still closes immediately, so
+ * the ordinary case of somebody leaving is unaffected.
+ */
+const DEPARTURE_GRACE_MS = 10000;
+/**
+ * What one outgoing video stream is allowed to cost.
+ *
+ * This is a mesh: every participant gets their own copy of your camera, so a
+ * phone on mobile upload is sending the same picture two or three times over.
+ * Left uncapped the encoder bids for whatever the link looked like it could
+ * carry a moment ago, overshoots on a link whose capacity moves around, and the
+ * result is the stutter-and-freeze that congestion produces rather than the
+ * graceful softening you want. Capping it, and telling the encoder to trade
+ * resolution for smoothness, keeps a talking head fluid on a weak connection.
+ *
+ * A shared screen gets far more, and spends it the other way: text has to stay
+ * readable, and a mostly-static screen doesn't need the frames.
+ */
+const CAMERA_MAX_BITRATE = 500_000;
+const SCREEN_MAX_BITRATE = 1_800_000;
 
 /**
- * Screen share is captured far above the camera cap — a 640×360 spreadsheet is
+ * Screen share is captured far above the camera cap - a 640×360 spreadsheet is
  * unreadable. Frame rate goes the other way: screen content is mostly static,
  * so spending the bitrate on resolution rather than motion is the right trade.
  */
@@ -156,11 +390,24 @@ const SCREEN_CONSTRAINTS: DisplayMediaStreamOptions = {
   audio: false,
 };
 
-/** True where the browser can capture a screen at all — no mobile browser can. */
-function canCaptureScreen(): boolean {
-  if (typeof navigator === 'undefined') return false;
+/**
+ * Why a screen can't be captured here, or null if it can.
+ *
+ * Worth telling apart, because one of the two is fixable and the other is not.
+ * Over plain http `navigator.mediaDevices` is absent entirely, so a desktop
+ * browser that shares screens perfectly well fails this test - and being told
+ * "open the room on a computer" while sitting at one is no help at all. The
+ * other case is real and permanent: no mobile browser implements
+ * getDisplayMedia, on Android or iOS, so there is nothing for the user to turn
+ * on. (Android Chrome does expose the method on some builds and then rejects
+ * the call, which startScreenShare handles where it lands.)
+ */
+function screenCaptureBlocker(): ScreenShareBlocker | null {
+  if (typeof navigator === 'undefined') return 'unsupported';
   const devices: MediaDevices | undefined = navigator.mediaDevices;
-  return typeof devices?.getDisplayMedia === 'function';
+  if (typeof devices?.getDisplayMedia === 'function') return null;
+  const secure = typeof window !== 'undefined' && window.isSecureContext;
+  return secure ? 'unsupported' : 'insecure';
 }
 
 export interface LocalCallState {
@@ -169,10 +416,32 @@ export interface LocalCallState {
   micOn: boolean;
   /** null = not yet requested, false = the user denied camera/mic permission. */
   hasMediaPermission: boolean | null;
-  /** Set when we're in the call without local media — see CallMediaError. */
+  /** Set when we're in the call without local media - see CallMediaError. */
   mediaError: CallMediaError | null;
   screenSharing: boolean;
   canScreenShare: boolean;
+  screenShareBlocked: ScreenShareBlocker | null;
+  /** Bumped whenever the outgoing video track is swapped - see VideoCallState. */
+  mediaEpoch: number;
+  /**
+   * True only where there is a second camera to switch to.
+   *
+   * A capability, not a screen size. The control bar is drawn in a 380px
+   * picture-in-picture window as well as in the room, and a CSS breakpoint -
+   * which is what used to hide this - reads that window as a phone and offered
+   * a desktop with one webcam a button that could not do anything.
+   */
+  canSwitchCamera: boolean;
+  /**
+   * Which way the camera we're capturing from points, as the track reports it.
+   *
+   * Only the self-view cares, and only about one thing: a front camera is shown
+   * mirrored because that is how you expect to see yourself move, and a back
+   * camera must not be - it is pointed at the world, where mirroring reverses
+   * every sign and every face in the room. Stays 'user' on a desktop, whose
+   * webcams report no facing at all and are all pointed at you.
+   */
+  cameraFacing: 'user' | 'environment';
 }
 
 type RemoteStreamHandler = (userId: string, stream: MediaStream | null) => void;
@@ -183,7 +452,7 @@ type BandwidthSafeguardHandler = () => void;
 interface PeerEntry {
   peerId: string;
   pc: RTCPeerConnection;
-  /** Connection generation — see WebrtcSignalPayload.gen. */
+  /** Connection generation - see WebrtcSignalPayload.gen. */
   gen: number;
   /** Perfect-negotiation role: the polite peer yields on an offer collision. */
   polite: boolean;
@@ -192,15 +461,17 @@ interface PeerEntry {
   makingOffer: boolean;
   ignoreOffer: boolean;
   isSettingRemoteAnswerPending: boolean;
-  /** Remote candidates that arrived before setRemoteDescription — applied on flush. */
+  /** Remote candidates that arrived before setRemoteDescription - applied on flush. */
   pendingCandidates: RTCIceCandidateInit[];
   /** Local candidates waiting to be sent as one batched message. */
   outboundCandidates: RTCIceCandidateInit[];
   iceFlushTimer: ReturnType<typeof setTimeout> | null;
   audioSender: RTCRtpSender | null;
   videoSender: RTCRtpSender | null;
-  /** Last time this connection did something encouraging — drives the watchdog. */
+  /** Last time this connection did something encouraging - drives the watchdog. */
   lastProgressAt: number;
+  /** An ICE restart has already been tried on this stall - don't loop on it. */
+  iceRestarted: boolean;
   /** True once we've announced ourselves, so `hello` can't ping-pong forever. */
   greeted: boolean;
 }
@@ -223,7 +494,7 @@ export interface CallManager {
   onPeerStatusChange: (handler: PeerStatusHandler) => () => void;
   onLocalStateChange: (handler: LocalStateHandler) => () => void;
   onBandwidthSafeguard: (handler: BandwidthSafeguardHandler) => () => void;
-  /** Tear everything down — call on room disconnect. */
+  /** Tear everything down - call on room disconnect. */
   destroy: () => void;
 }
 
@@ -244,10 +515,13 @@ function mapConnectionState(state: RTCPeerConnectionState): PeerConnectionStatus
 }
 
 export function createCallManager(channel: RealtimeChannel, localUserId: string): CallManager {
+  // No-op unless someone has switched tracing on in this browser profile, and
+  // compiled out of production entirely - see mediaDiagnostics.
+  installMediaDiagnostics();
   const iceServers = buildIceServers();
   const peers = new Map<string, PeerEntry>();
   const remoteStreams = new Map<string, MediaStream>();
-  /** Serializes signal handling per peer — see handleSignal. */
+  /** Serializes signal handling per peer - see handleSignal. */
   const signalQueues = new Map<string, Promise<void>>();
   /** Highest generation we've used for a peer, kept across rebuilds. */
   const generations = new Map<string, number>();
@@ -255,6 +529,8 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
   let prejoinBuffer: { senderId: string; signal: WebrtcSignalPayload; at: number }[] = [];
   /** peerId → when they last announced themselves, for the presence-lag grace period. */
   const helloPeers = new Map<string, number>();
+  /** peerId → when the roster stopped listing them - see DEPARTURE_GRACE_MS. */
+  const departingPeers = new Map<string, number>();
   /** Everyone we believe is in the call: the presence roster plus recent greeters. */
   let currentPeerIds = new Set<string>();
   /** Latest presence-derived roster, kept so the grace period can be re-applied. */
@@ -270,6 +546,50 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
   let micOn = false;
   let hasMediaPermission: boolean | null = null;
   let mediaError: CallMediaError | null = null;
+  /**
+   * The real capture device we settled on, so that every later re-acquire -
+   * recovering from a backgrounded phone, say - opens the same endpoint rather
+   * than drifting back to whichever one Windows nominates for phone calls.
+   */
+  let micDeviceId: string | null = null;
+  /**
+   * The camera we were last asked to use, once one has been picked off the
+   * device list. Null until then, which leaves capture on facingMode - the only
+   * thing a phone can be asked for before permission makes its list readable.
+   */
+  let videoDeviceId: string | null = null;
+  /** Every camera on this machine, in the order switchCamera cycles them. */
+  let videoInputIds: string[] = [];
+  let canSwitchCamera = false;
+  /** See LocalCallState.mediaEpoch - every outgoing-video swap bumps it. */
+  let mediaEpoch = 0;
+
+  const audioConstraints = (): AudioConstraints => ({
+    ...AUDIO_CONSTRAINTS,
+    ...(micDeviceId ? { deviceId: { exact: micDeviceId } } : {}),
+  });
+
+  const cameraConstraints = (): MediaTrackConstraints =>
+    videoConstraints({ deviceId: videoDeviceId, facing: facingMode });
+
+  /**
+   * Record which way the camera we just opened actually points.
+   *
+   * The track is asked rather than the request, because the two differ in both
+   * directions: a phone told `facingMode: 'environment'` may hand back a lens it
+   * labels differently, and a camera opened by device id reports its facing
+   * without ever having been asked for one. Where nothing is reported - every
+   * desktop webcam - a request by device id leaves the facing alone, since
+   * "the next camera in the list" says nothing about which way it points.
+   */
+  const adoptFacing = (
+    track: MediaStreamTrack,
+    target: { deviceId?: string | null; facing: 'user' | 'environment' }
+  ) => {
+    const reported = track.getSettings().facingMode;
+    if (reported === 'user' || reported === 'environment') facingMode = reported;
+    else if (!target.deviceId) facingMode = target.facing;
+  };
 
   const remoteStreamHandlers = new Set<RemoteStreamHandler>();
   const peerStatusHandlers = new Set<PeerStatusHandler>();
@@ -280,6 +600,7 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
     // Mirrors the same updatePresence() mechanism already used for username/role,
     // so UsersPanel and a video tile grid both read from one presence roster.
     channel.updatePresence({ inCall, cameraOn, micOn, screenSharing });
+    const blocker = screenCaptureBlocker();
     const state: LocalCallState = {
       inCall,
       cameraOn,
@@ -287,10 +608,73 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
       hasMediaPermission,
       mediaError,
       screenSharing,
-      canScreenShare: canCaptureScreen(),
+      canScreenShare: blocker === null,
+      screenShareBlocked: blocker,
+      mediaEpoch,
+      canSwitchCamera,
+      cameraFacing: facingMode,
     };
     localStateHandlers.forEach((h) => h(state));
   };
+
+  /**
+   * Re-read how many cameras this machine has.
+   *
+   * Deliberately run *after* the first capture: enumerateDevices() returns one
+   * blank entry per device until permission has been granted, so counting
+   * before that would decide the question on placeholders. Re-run on
+   * devicechange, since plugging in a webcam mid-call is the case where the
+   * answer changes.
+   */
+  const refreshVideoInputs = async () => {
+    if (mediaUnavailableReason()) return;
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      videoInputIds = devices
+        .filter((d) => d.kind === 'videoinput' && d.deviceId && d.deviceId !== 'default')
+        .map((d) => d.deviceId);
+    } catch {
+      return; // Enumeration refused - leave the button hidden rather than guess.
+    }
+    // The camera we pinned has been unplugged. Forget it now, while the only
+    // cost is going back to the default one: left in place it would fail every
+    // later capture outright, `exact` being the whole point of pinning it.
+    if (videoDeviceId && !videoInputIds.includes(videoDeviceId)) videoDeviceId = null;
+    // A handset always has a camera on each face, whatever its device list says
+    // - and it routinely says one nameless entry until permission lands, or
+    // five once it does. See switchCamera: there, the flip is a direction.
+    const next = videoInputIds.length > 1 || hasCoarsePointer();
+    if (next === canSwitchCamera) return;
+    canSwitchCamera = next;
+    emitLocalState();
+  };
+
+  const onDeviceChange = () => void refreshVideoInputs();
+  if (typeof navigator !== 'undefined') {
+    navigator.mediaDevices?.addEventListener?.('devicechange', onDeviceChange);
+  }
+
+  /**
+   * Turning the phone sideways changes which shape the capture should be.
+   *
+   * The camera doesn't notice - a track opened as 9:16 keeps sending 9:16 into a
+   * screen that is now 16:9, so the picture that filled the phone a moment ago
+   * is a tall sliver with black down both sides. Reshaping the live track costs
+   * nothing (it is a crop, not a new capture: no permission, no black frame, no
+   * renegotiation) and the tiles pick the new dimensions up from the <video>
+   * element's own `resize` event.
+   */
+  const orientationQuery =
+    typeof window !== 'undefined' ? (window.matchMedia?.('(orientation: portrait)') ?? null) : null;
+
+  const onOrientationChange = () => {
+    // localStream only ever holds the camera - a shared screen lives in its own
+    // stream and is not ours to reshape.
+    const track = localStream?.getVideoTracks()[0];
+    if (!track) return;
+    void track.applyConstraints(reshapeConstraints()).catch(() => {});
+  };
+  orientationQuery?.addEventListener?.('change', onOrientationChange);
 
   const emitStatus = (peerId: string, status: PeerConnectionStatus) => {
     peerStatusHandlers.forEach((h) => h(peerId, status));
@@ -347,7 +731,7 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
     try {
       entry.pc.close();
     } catch {
-      // already closed — nothing to do
+      // already closed - nothing to do
     }
     peers.delete(peerId);
     if (!opts.keepStream) {
@@ -356,13 +740,45 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
     }
   };
 
-  /** The participant left the call — drop the connection and their tile state. */
+  /** The participant left the call - drop the connection and their tile state. */
   const closePeer = (peerId: string) => {
+    departingPeers.delete(peerId);
     if (!peers.has(peerId) && !remoteStreams.has(peerId)) return;
     teardownPeer(peerId, { keepStream: false });
     signalQueues.delete(peerId);
     generations.delete(peerId);
     emitStatus(peerId, 'closed');
+  };
+
+  /**
+   * Hold one video sender to the budget above.
+   *
+   * Applied on every track swap and again once the connection comes up: before
+   * the first negotiation completes the sender has no encodings to modify, and
+   * setParameters refuses a list of a different length than the one it handed
+   * out, so the early attempts are expected to find nothing and do nothing.
+   */
+  const applyVideoEncoding = (sender: RTCRtpSender | null) => {
+    if (!sender) return;
+    let params: RTCRtpSendParameters;
+    try {
+      params = sender.getParameters();
+    } catch {
+      return;
+    }
+    const [encoding] = params.encodings ?? [];
+    if (!encoding) return;
+    encoding.maxBitrate = screenSharing ? SCREEN_MAX_BITRATE : CAMERA_MAX_BITRATE;
+    encoding.maxFramerate = screenSharing ? 15 : 24;
+    // Not in lib.dom's RTCRtpSendParameters, but implemented everywhere that
+    // matters - and it is the half of this that decides *how* a starved encoder
+    // gives up: a face should go soft and stay moving, a screen should stay
+    // readable and drop frames.
+    (params as RTCRtpSendParameters & { degradationPreference?: string }).degradationPreference =
+      screenSharing ? 'maintain-resolution' : 'balanced';
+    void sender.setParameters(params).catch((err) => {
+      console.warn('[SyncFlix] Could not cap outgoing video:', err);
+    });
   };
 
   const attachLocalTracks = (entry: PeerEntry) => {
@@ -373,10 +789,21 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
       ? screenStream?.getVideoTracks()[0]
       : localStream?.getVideoTracks()[0];
     if (videoTrack && entry.videoSender) void entry.videoSender.replaceTrack(videoTrack);
+    applyVideoEncoding(entry.videoSender);
   };
 
   const createPeerEntry = (peerId: string, gen: number): PeerEntry => {
-    const pc = new RTCPeerConnection({ iceServers, iceCandidatePoolSize: 4 });
+    // max-bundle puts audio and video on one transport instead of two, which
+    // halves the candidate pairs to gather, check and keep alive. On a mobile
+    // network - where every extra pair is another thing to lose when the radio
+    // changes state - that is the difference between one connection to nurse
+    // through a blip and two.
+    const pc = new RTCPeerConnection({
+      iceServers,
+      iceCandidatePoolSize: 4,
+      bundlePolicy: 'max-bundle',
+      rtcpMuxPolicy: 'require',
+    });
     const entry: PeerEntry = {
       peerId,
       pc,
@@ -393,11 +820,12 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
       audioSender: null,
       videoSender: null,
       lastProgressAt: Date.now(),
+      iceRestarted: false,
       greeted: false,
     };
 
-    // Both sides build the same m-line layout up front — one audio, one video,
-    // in that order — regardless of what media either of us actually has. Every
+    // Both sides build the same m-line layout up front - one audio, one video,
+    // in that order - regardless of what media either of us actually has. Every
     // later media change is a replaceTrack into these fixed slots, so the call
     // never has to renegotiate and can never end up with mismatched sections.
     const streams = localStream ? [localStream] : [];
@@ -419,7 +847,7 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
 
     pc.onicecandidate = ({ candidate }) => {
       if (!candidate) {
-        // End of gathering — send whatever is left immediately.
+        // End of gathering - send whatever is left immediately.
         flushOutboundCandidates(entry);
         return;
       }
@@ -434,7 +862,7 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
 
     pc.ontrack = (event) => {
       // With fixed transceivers a track can arrive before the far side has any
-      // media attached, and some browsers hand us no stream in that case — fall
+      // media attached, and some browsers hand us no stream in that case - fall
       // back to a per-peer stream so the track is never silently dropped.
       let stream = event.streams[0] ?? remoteStreams.get(peerId);
       if (!stream) stream = new MediaStream();
@@ -446,7 +874,7 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
       };
       publish();
       // A track that starts muted (camera off at connect time) unmutes later
-      // without any further signaling — re-publish so the tile picks it up.
+      // without any further signaling - re-publish so the tile picks it up.
       event.track.onunmute = publish;
     };
 
@@ -457,7 +885,13 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
     };
 
     pc.onconnectionstatechange = () => {
-      if (pc.connectionState === 'connected') entry.lastProgressAt = Date.now();
+      if (pc.connectionState === 'connected') {
+        entry.lastProgressAt = Date.now();
+        // Recovered - the next stall is a new one and gets its own restart.
+        entry.iceRestarted = false;
+        // The first moment the sender has encodings to cap - see applyVideoEncoding.
+        applyVideoEncoding(entry.videoSender);
+      }
       emitStatus(peerId, mapConnectionState(pc.connectionState));
     };
 
@@ -466,7 +900,7 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
 
   /**
    * Returns the connection for a peer, creating it if needed. A `remoteGen`
-   * newer than ours means the far side rebuilt — we rebuild to match, so both
+   * newer than ours means the far side rebuilt - we rebuild to match, so both
    * ends are always talking through the same generation of connection.
    */
   const ensurePeer = (peerId: string, remoteGen = 0): PeerEntry => {
@@ -517,7 +951,7 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
   /**
    * Runs peer work one item at a time. setLocalDescription/setRemoteDescription
    * are async, and letting two signals interleave leaves the connection in a
-   * signaling state the next call rejects — which used to wedge a peer for good.
+   * signaling state the next call rejects - which used to wedge a peer for good.
    */
   const queueSignalWork = (peerId: string, work: () => Promise<void>) => {
     const previous = signalQueues.get(peerId) ?? Promise.resolve();
@@ -545,7 +979,7 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
       return;
     }
 
-    // Perfect negotiation — only reachable via renegotiation, since the opening
+    // Perfect negotiation - only reachable via renegotiation, since the opening
     // exchange has a single designated offerer.
     // https://developer.mozilla.org/docs/Web/API/WebRTC_API/Perfect_negotiation
     const readyForOffer =
@@ -578,7 +1012,7 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
       currentPeerIds.add(peerId);
       const entry = ensurePeer(peerId);
       // Answer a greeting from someone we hadn't heard of, so they learn about
-      // us too even if presence hasn't propagated. Once is enough — replying to
+      // us too even if presence hasn't propagated. Once is enough - replying to
       // replies would loop forever.
       if (!known && !entry.greeted) {
         entry.greeted = true;
@@ -596,7 +1030,7 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
     }
 
     const entry = ensurePeer(peerId, remoteGen);
-    // A straggler from a connection we've already replaced — applying it would
+    // A straggler from a connection we've already replaced - applying it would
     // corrupt the live one.
     if (remoteGen < entry.gen) return;
 
@@ -614,7 +1048,7 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
         if (!entry.pc.remoteDescription) {
           // Candidates routinely beat the description they belong to. Holding
           // them until it lands is the difference between a connection and a
-          // silent failure — addIceCandidate would just throw them away.
+          // silent failure - addIceCandidate would just throw them away.
           entry.pendingCandidates.push(candidate);
           continue;
         }
@@ -660,7 +1094,7 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
     reconcilePeers();
 
     // Snapshot: rebuildPeer() replaces entries in `peers`, and a Map visits
-    // anything added mid-iteration — which would rebuild the same peer twice.
+    // anything added mid-iteration - which would rebuild the same peer twice.
     Array.from(peers.keys()).forEach((peerId) => {
       const entry = peers.get(peerId);
       if (!entry || !currentPeerIds.has(peerId)) return;
@@ -675,18 +1109,36 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
       // tear the connection down and chase each other's rebuilds.
       const patience = entry.initiator ? 1 : RESPONDER_PATIENCE;
 
-      if (state === 'failed' || stalledFor > REBUILD_AFTER_MS * patience) {
-        rebuildPeer(peerId);
-        return;
-      }
-
-      if (stalledFor > ICE_RESTART_AFTER_MS * patience && entry.initiator) {
+      // One ICE restart before anything heavier - including straight away on
+      // `failed`, which used to go directly to a rebuild.
+      //
+      // A phone changing address under a live connection (walking off Wi-Fi
+      // onto mobile data, the radio re-associating) is the commonest way a call
+      // fails, and re-gathering candidates is the exact remedy: the media path
+      // survives and so does the tile. A rebuild - new connection, fresh
+      // offer/answer, a black tile for a couple of seconds - is a poor first
+      // answer to that. Once per stall only, so a connection that genuinely
+      // cannot come back is still rebuilt a few seconds later.
+      if (
+        entry.initiator &&
+        !entry.iceRestarted &&
+        (state === 'failed' || stalledFor > ICE_RESTART_AFTER_MS)
+      ) {
         try {
           entry.pc.restartIce(); // fires onnegotiationneeded → fresh offer
+          entry.iceRestarted = true;
           entry.lastProgressAt = now;
+          return;
         } catch (err) {
           console.warn('[SyncFlix] ICE restart failed:', err);
         }
+      }
+
+      if (
+        stalledFor > REBUILD_AFTER_MS * patience ||
+        (state === 'failed' && stalledFor > ICE_RESTART_AFTER_MS * patience)
+      ) {
+        rebuildPeer(peerId);
       }
     });
   };
@@ -729,14 +1181,192 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
       }
     });
 
-    Array.from(peers.keys())
-      .filter((id) => !next.has(id))
-      .forEach((id) => closePeer(id));
+    // A peer missing from the roster is on notice, not gone - see
+    // DEPARTURE_GRACE_MS. Their connection stays up in the meantime, so a roster
+    // that flickers costs nothing at all rather than costing the call.
+    const now = Date.now();
+    Array.from(peers.keys()).forEach((id) => {
+      if (next.has(id)) {
+        departingPeers.delete(id);
+        return;
+      }
+      const since = departingPeers.get(id);
+      if (since === undefined) {
+        departingPeers.set(id, now);
+        return;
+      }
+      if (now - since < DEPARTURE_GRACE_MS) return;
+      closePeer(id);
+    });
   };
 
   const syncPeers = (peerIds: string[]) => {
     presencePeerIds = new Set(peerIds.filter((id) => id !== localUserId));
     reconcilePeers();
+  };
+
+  /**
+   * Put a freshly captured mic track on the wire in place of the current one.
+   *
+   * The audio transceiver already exists on every connection, so this is a
+   * replaceTrack throughout and nothing renegotiates. Being muted is carried
+   * over deliberately: swapping devices shouldn't un-mute you - and since mute
+   * now means the microphone is closed rather than silenced (see toggleMic),
+   * carrying it over means throwing the new capture away rather than holding it
+   * open with `enabled = false`. Reachable in the moment between joining and
+   * pinDedicatedMic landing, which is short but is exactly long enough to press
+   * the mute button in.
+   */
+  const swapAudioTrack = (track: MediaStreamTrack) => {
+    if (!localStream || !micOn) {
+      track.stop();
+      return;
+    }
+    const stale = localStream.getAudioTracks()[0];
+    if (stale) {
+      localStream.removeTrack(stale);
+      stale.stop();
+    }
+    localStream.addTrack(track);
+    peers.forEach((entry) => void entry.audioSender?.replaceTrack(track));
+  };
+
+  /** One microphone capture on whatever `micDeviceId` currently says. Null if it fails. */
+  const openMic = async (): Promise<MediaStreamTrack | null> => {
+    if (mediaUnavailableReason()) return null;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints() });
+      const [track] = stream.getAudioTracks();
+      if (!track) {
+        stream.getTracks().forEach((t) => t.stop());
+        return null;
+      }
+      return track;
+    } catch (err) {
+      console.warn('[SyncFlix] Failed to capture microphone:', err);
+      return null;
+    }
+  };
+
+  /**
+   * The endpoint to open, decided without capturing anything first.
+   *
+   * Answerable only once this origin has been granted the microphone at some
+   * point: before that, enumerateDevices() returns one blank placeholder per
+   * device and there is nothing to tell them apart by. Null then, and the
+   * capture goes ahead unpinned with pinDedicatedMic to follow it.
+   */
+  const preferredMicDeviceId = async (): Promise<string | null> => {
+    if (mediaUnavailableReason()) return null;
+    try {
+      return chooseMic(await navigator.mediaDevices.enumerateDevices())?.deviceId ?? null;
+    } catch {
+      return null; // enumeration refused - carry on unpinned
+    }
+  };
+
+  /**
+   * Open the microphone the way join() does: endpoint first, capture second.
+   *
+   * The resolution step is the point of this wrapper. Without it a re-acquire
+   * issues a bare `audio: {...}` request, which is served from the `default`
+   * pseudo-device - the endpoint the OS builds its ducking around and the one
+   * that drags a Bluetooth headset into hands-free. Joining has always resolved
+   * the endpoint up front, so it opened a named device and the film stayed put;
+   * unmuting did not, so unmuting mid-call reopened `default` and quietened the
+   * film for the rest of the call. That asymmetry is the whole bug: it was
+   * audible on unmute and never on join, for no reason other than which path
+   * asked the question first.
+   *
+   * The pinned attempt falls back to unpinned rather than failing: an `exact`
+   * device id is a hard constraint, so a headset unplugged since it was
+   * enumerated would otherwise leave the mic stuck off with nothing to say why.
+   * pinDedicatedMic then follows the capture and swaps back off `default` as
+   * soon as the live capture makes the device list readable again.
+   */
+  const captureAudio = async (): Promise<MediaStreamTrack | null> => {
+    if (mediaUnavailableReason()) return null;
+    if (!micDeviceId) micDeviceId = await preferredMicDeviceId();
+    const track = await openMic();
+    if (track || !micDeviceId) return track;
+    micDeviceId = null;
+    return openMic();
+  };
+
+  /**
+   * Re-open the microphone as a named, ordinary device rather than "whichever
+   * one is for phone calls".
+   *
+   * A bare `audio: {...}` request is served from the `default` pseudo-device,
+   * which on Windows resolves through the communications endpoint - the thing
+   * the OS ducks everything else around, and the thing that pulls a Bluetooth
+   * headset into hands-free mode. Naming a real device instead opens a plain
+   * multimedia capture, so the ducking never arms and the headset keeps its
+   * stereo profile.
+   *
+   * See chooseMic for which device and why.
+   *
+   * This is the fallback path, and on a machine that has been here before it
+   * does nothing: every capture resolves the endpoint before it opens anything
+   * (see captureAudio), so `default` is never opened in the first place. What's
+   * left for this to cover is the one case where that's impossible - the very
+   * first visit, where labels and groupIds are blank until a capture has
+   * granted permission, so the endpoint can only be chosen after the fact and
+   * swapped in. Every path that opens the mic - joining, unmuting, recovering
+   * from a backgrounded phone - runs this afterwards for exactly that case.
+   */
+  const pinDedicatedMic = async () => {
+    if (!inCall || !localStream || micDeviceId) return;
+    if (!localStream.getAudioTracks()[0]) return;
+
+    let chosen: MediaDeviceInfo | undefined;
+    try {
+      chosen = chooseMic(await navigator.mediaDevices.enumerateDevices());
+    } catch {
+      return;
+    }
+    // Nothing enumerable to move to.
+    if (!chosen) return;
+
+    micDeviceId = chosen.deviceId;
+    // openMic rather than captureAudio: the endpoint is already decided here,
+    // and captureAudio's unpinned retry would answer a failed pin by swapping
+    // in a fresh `default` capture - undoing the pin and interrupting the
+    // outgoing audio to arrive back where we started.
+    const track = await openMic();
+    if (!track) {
+      micDeviceId = null;
+      return;
+    }
+    if (!inCall) {
+      track.stop();
+      return;
+    }
+    swapAudioTrack(track);
+    reportMicSettings(track, chosen.label);
+  };
+
+  /**
+   * What the browser actually gave us, as opposed to what we asked for.
+   *
+   * Every constraint here is a request the browser may decline, and it declines
+   * silently. If the OS is still quietening other apps during a call, this line
+   * is what separates "Chrome ignored us and enabled echo cancellation anyway"
+   * from "Chrome did as it was told and the ducking is coming from somewhere
+   * this page cannot reach" - which are two completely different problems.
+   */
+  const reportMicSettings = (track: MediaStreamTrack, label: string) => {
+    const s = track.getSettings() as MediaTrackSettings & { latency?: number };
+    console.info(
+      // `pinned` is the line that says whether this capture can arm the OS's
+      // ducking at all: `no` means it went out through the `default`
+      // pseudo-device. Reported per capture rather than per call, because
+      // joining and unmuting are separate captures and used to disagree.
+      `[SyncFlix] mic: ${label} | pinned=${micDeviceId ? 'yes' : 'no (default endpoint)'} ` +
+        `echoCancellation=${s.echoCancellation} ` +
+        `noiseSuppression=${s.noiseSuppression} autoGainControl=${s.autoGainControl} ` +
+        `channels=${s.channelCount} sampleRate=${s.sampleRate}`
+    );
   };
 
   const join = async () => {
@@ -747,49 +1377,89 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
 
     const blocked = mediaUnavailableReason();
     if (blocked) {
-      // Nothing to ask for — getUserMedia doesn't exist here. Join receive-only
+      // Nothing to ask for - getUserMedia doesn't exist here. Join receive-only
       // so the room is still usable, and let the UI explain the real reason.
       localStream = new MediaStream();
       hasMediaPermission = false;
       mediaError = blocked;
     } else {
-      try {
-        localStream = await navigator.mediaDevices.getUserMedia({
-          video: wantVideo ? videoConstraints(facingMode) : false,
-          audio: AUDIO_CONSTRAINTS,
-        });
-        hasMediaPermission = true;
-        mediaError = null;
-      } catch {
+      // Choose the endpoint *before* opening anything.
+      //
+      // pinDedicatedMic swaps onto a dedicated input a moment after joining,
+      // which leaves a second or so where capture is still running on whatever
+      // Windows nominates for phone calls - long enough to arm the OS's ducking
+      // on every single join, and the attenuation doesn't necessarily let go
+      // the instant the stream does. Permission persists per origin, so on
+      // every visit after the first the device list is already readable here
+      // and the whole window disappears: the nominated endpoint is simply never
+      // opened. On a first-ever visit the list is blank, this resolves to null,
+      // and pinDedicatedMic covers it afterwards exactly as before.
+      micDeviceId = await preferredMicDeviceId();
+
+      // Each fallback drops one requirement, most valuable last: the camera
+      // first, since a call without video is still a call; then the pinned
+      // endpoint, since an `exact` device id is a hard constraint and a mic
+      // unplugged between enumerating and capturing fails the request outright
+      // - but only *after* the camera has been ruled out, or a denied camera
+      // would send us back to the endpoint we just went to trouble to avoid.
+      const attempts: { video: boolean; pinned: boolean }[] = [
+        { video: wantVideo, pinned: true },
+        { video: false, pinned: true },
+        { video: false, pinned: false },
+      ];
+      let failure: unknown = null;
+      for (const attempt of attempts) {
+        if (!attempt.pinned) {
+          if (!micDeviceId) break; // identical to the attempt that just failed
+          micDeviceId = null;
+        }
         try {
-          // Camera may be unavailable/denied while mic still works — degrade rather than fail outright.
           localStream = await navigator.mediaDevices.getUserMedia({
-            video: false,
-            audio: AUDIO_CONSTRAINTS,
+            video: attempt.video ? cameraConstraints() : false,
+            audio: audioConstraints(),
           });
           hasMediaPermission = true;
           mediaError = null;
+          failure = null;
+          break;
         } catch (err) {
-          // No devices at all. Join anyway, receive-only: being able to see and
-          // hear everyone else is far better than being locked out of the call.
-          console.warn('[SyncFlix] Camera/mic unavailable, joining receive-only:', err);
-          localStream = new MediaStream();
-          hasMediaPermission = false;
-          mediaError =
-            err instanceof DOMException && err.name === 'NotFoundError' ? 'unavailable' : 'denied';
+          failure = err;
         }
+      }
+
+      if (failure || !localStream) {
+        // No devices at all. Join anyway, receive-only: being able to see and
+        // hear everyone else is far better than being locked out of the call.
+        console.warn('[SyncFlix] Camera/mic unavailable, joining receive-only:', failure);
+        localStream = new MediaStream();
+        hasMediaPermission = false;
+        micDeviceId = null;
+        mediaError =
+          failure instanceof DOMException && failure.name === 'NotFoundError'
+            ? 'unavailable'
+            : 'denied';
       }
     }
 
     inCall = true;
     cameraOn = localStream.getVideoTracks().length > 0;
     micOn = localStream.getAudioTracks().length > 0;
+    // A returning visitor can land straight on the back camera, videoDeviceId
+    // having been remembered - so the opening capture is asked which way it
+    // points too, not only the ones switchCamera opens.
+    const openingCamera = localStream.getVideoTracks()[0];
+    if (openingCamera) adoptFacing(openingCamera, { deviceId: videoDeviceId, facing: facingMode });
+    // Reported for the opening capture as well as the pinned one, because
+    // pinning is skipped on plenty of machines and this is the line that says
+    // whether the browser honoured the constraints at all.
+    const opening = localStream.getAudioTracks()[0];
+    if (opening) reportMicSettings(opening, `${opening.label} (join)`);
     if (!wantVideo && currentPeerIds.size > 0) {
       bandwidthSafeguardHandlers.forEach((h) => h());
     }
     emitLocalState();
 
-    // Announce once to the whole room rather than per peer — presence may not
+    // Announce once to the whole room rather than per peer - presence may not
     // have told us about everyone yet, and this is one message either way.
     sendSignal('*', 'hello', null);
     currentPeerIds.forEach((peerId) => {
@@ -808,12 +1478,19 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
       });
 
     startWatchdog();
+
+    // Deliberately not awaited: connecting shouldn't wait on a second capture,
+    // and the swap is a replaceTrack that lands cleanly whenever it finishes.
+    void pinDedicatedMic();
+    // Same reasoning, and it can only be answered now: the device list only
+    // becomes readable once the capture above has granted permission.
+    void refreshVideoInputs();
   };
 
   /**
    * Re-acquire capture tracks the OS took away from us.
    *
-   * Locking a phone or switching apps ends the camera and mic tracks outright —
+   * Locking a phone or switching apps ends the camera and mic tracks outright -
    * they don't resume when you come back, so without this you'd return to the
    * call still "on" but publishing nothing, and everyone would be staring at a
    * frozen frame. Recovered tracks go into the existing transceivers via
@@ -827,10 +1504,15 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
     const audioDead = micOn && (localStream.getAudioTracks()[0]?.readyState ?? 'ended') === 'ended';
     if (!videoDead && !audioDead) return;
 
+    // Same endpoint discipline as every other capture: without it a recovery
+    // reopens the mic through `default` and re-arms the OS ducking that the
+    // rest of this file exists to avoid. See captureAudio.
+    if (audioDead && !micDeviceId) micDeviceId = await preferredMicDeviceId();
+
     try {
       const fresh = await navigator.mediaDevices.getUserMedia({
-        video: videoDead ? videoConstraints(facingMode) : false,
-        audio: audioDead ? AUDIO_CONSTRAINTS : false,
+        video: videoDead ? cameraConstraints() : false,
+        audio: audioDead ? audioConstraints() : false,
       });
       if (!inCall || !localStream) {
         fresh.getTracks().forEach((t) => t.stop());
@@ -848,6 +1530,9 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
       // replace the screen with the camera.
       publishVideoTrack();
       emitLocalState();
+      // Covers the recovery that had to go out unpinned, exactly as join() and
+      // reacquireMic() do.
+      if (audioDead) void pinDedicatedMic();
     } catch (err) {
       console.warn('[SyncFlix] Failed to recover camera/mic after backgrounding:', err);
     }
@@ -876,18 +1561,92 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
     cameraOn = false;
     micOn = false;
     mediaError = null;
+    // Both re-decided per call: the headset - and the camera - connected last
+    // time may not be the one connected now, and an `exact` deviceId naming a
+    // device that has since been unplugged fails the whole capture.
+    micDeviceId = null;
+    videoDeviceId = null;
     emitLocalState();
   };
 
+  /**
+   * Muting closes the microphone rather than silencing it.
+   *
+   * `track.enabled = false` is the conventional mute and is the wrong one here.
+   * It stops the track sending while leaving the capture open, and an open
+   * capture is precisely what the operating system reacts to: on Windows the
+   * ducking that quietens everything else is armed by a microphone being
+   * *held*, not by anything being said into it. Muting the usual way therefore
+   * left the film exactly as quiet as before - which is what made this worth
+   * changing, and is a demonstrated reason rather than a preference.
+   *
+   * It costs a getUserMedia on unmute. That is affordable because permission is
+   * already granted (no prompt, no picker) and the device is already chosen, so
+   * it resolves in a few hundred milliseconds; and because the transceivers are
+   * fixed, the returning track goes in with replaceTrack and nothing
+   * renegotiates. The side benefit is that the browser's recording indicator
+   * now means what people assume it means.
+   */
+  /** Set while a re-acquire is in flight, so the button can't be double-fired. */
+  let micBusy = false;
+
+  const releaseMic = () => {
+    const track = localStream?.getAudioTracks()[0];
+    if (!track || !localStream) return;
+    localStream.removeTrack(track);
+    track.stop();
+    // Emptying the sender rather than leaving a dead track in it: a stopped
+    // track left on the wire is indistinguishable, to the far side, from one
+    // that has simply gone silent.
+    peers.forEach((entry) => void entry.audioSender?.replaceTrack(null));
+  };
+
+  const reacquireMic = async () => {
+    const track = await captureAudio();
+    if (!track) return false;
+    // Hung up, or muted again, while the capture was resolving.
+    if (!inCall || !micOn) {
+      track.stop();
+      return false;
+    }
+    localStream?.addTrack(track);
+    peers.forEach((entry) => void entry.audioSender?.replaceTrack(track));
+    reportMicSettings(track, `${track.label} (unmute)`);
+    // The same follow-up join() does, and for the same reason: where the device
+    // list wasn't readable in time, this is what moves the capture off `default`
+    // once it is. Not awaited - unmuting shouldn't wait on a second capture, and
+    // the swap is a replaceTrack that lands cleanly whenever it finishes.
+    void pinDedicatedMic();
+    return true;
+  };
+
   const toggleMic = () => {
-    if (!inCall || !localStream) return;
-    const audioTracks = localStream.getAudioTracks();
-    // Joined receive-only (no mic granted) — don't advertise an unmuted mic that
-    // isn't sending anything.
-    if (audioTracks.length === 0) return;
-    micOn = !micOn;
-    audioTracks.forEach((track) => (track.enabled = micOn));
-    emitLocalState();
+    if (!inCall || !localStream || micBusy) return;
+    // Joined receive-only: no mic was ever granted, so there is nothing to
+    // unmute and no point advertising one that isn't sending anything.
+    if (hasMediaPermission === false) return;
+
+    if (micOn) {
+      micOn = false;
+      releaseMic();
+      emitLocalState();
+      return;
+    }
+
+    micOn = true;
+    micBusy = true;
+    emitLocalState(); // the button responds now, not when the device opens
+    void reacquireMic()
+      .then((ok) => {
+        if (ok || !inCall) return;
+        // The device didn't come back - someone else has it, or it's gone.
+        // Say so by falling back to muted rather than showing a live mic.
+        micOn = false;
+        emitLocalState();
+      })
+      .finally(() => {
+        micBusy = false;
+      });
   };
 
   const toggleCamera = async () => {
@@ -908,15 +1667,16 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
     // First time turning the camera on this call (e.g. joined audio-only under
     // the bandwidth safeguard, or permission was granted after joining).
     // The video transceiver already exists on every connection, so dropping the
-    // track into it needs no renegotiation — and nothing can collide.
+    // track into it needs no renegotiation - and nothing can collide.
     if (mediaUnavailableReason()) return;
     try {
       const videoStream = await navigator.mediaDevices.getUserMedia({
-        video: videoConstraints(facingMode),
+        video: cameraConstraints(),
       });
       const [track] = videoStream.getVideoTracks();
       if (!track) return;
       localStream.addTrack(track);
+      adoptFacing(track, { deviceId: videoDeviceId, facing: facingMode });
       // Goes through publishVideoTrack so enabling the camera mid-share stages
       // it behind the screen rather than yanking the screen off the wire.
       publishVideoTrack();
@@ -941,7 +1701,14 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
       : (localStream?.getVideoTracks()[0] ?? null);
     peers.forEach((entry) => {
       void entry.videoSender?.replaceTrack(track);
+      // The budget differs between a camera and a screen, so it is re-applied
+      // with the track rather than once at connect time.
+      applyVideoEncoding(entry.videoSender);
     });
+    // Whatever the local preview is showing is now the wrong track - see
+    // LocalCallState.mediaEpoch. Every path that changes outgoing video comes
+    // through here, so this is the one place that has to say so.
+    mediaEpoch += 1;
   };
 
   const stopScreenShare = () => {
@@ -957,7 +1724,7 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
   };
 
   const startScreenShare = async () => {
-    if (!inCall || screenSharing || !canCaptureScreen()) return;
+    if (!inCall || screenSharing || screenCaptureBlocker()) return;
     try {
       const captured = await navigator.mediaDevices.getDisplayMedia(SCREEN_CONSTRAINTS);
       const [track] = captured.getVideoTracks();
@@ -978,7 +1745,7 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
       publishVideoTrack();
       emitLocalState();
     } catch (err) {
-      // Cancelling the picker rejects — that's a normal outcome, not a failure.
+      // Cancelling the picker rejects - that's a normal outcome, not a failure.
       if (!(err instanceof DOMException && err.name === 'NotAllowedError')) {
         console.warn('[SyncFlix] Screen share failed:', err);
       }
@@ -990,26 +1757,112 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
     else await startScreenShare();
   };
 
+  /**
+   * Move capture to the next camera on the device.
+   *
+   * Named devices, not a facingMode flip: on a laptop with a webcam and a
+   * capture card, or a phone whose list runs to four lenses, "the other one"
+   * isn't a direction. The chosen device is remembered (see videoDeviceId) so a
+   * later re-acquire - recovering from a backgrounded phone, turning the camera
+   * back on - comes back on the camera you picked rather than the default one.
+   * facingMode remains the fallback for a device whose list we can't read.
+   */
+  /** Set while a switch is in flight, so a double-tap can't open three cameras. */
+  let switchingCamera = false;
+
   const switchCamera = async () => {
-    if (!inCall || !cameraOn || !localStream || mediaUnavailableReason()) return;
-    const nextFacing = facingMode === 'user' ? 'environment' : 'user';
-    try {
-      const newStream = await navigator.mediaDevices.getUserMedia({
-        video: videoConstraints(nextFacing),
+    if (!inCall || !cameraOn || !localStream || switchingCamera) return;
+    if (mediaUnavailableReason()) return;
+
+    // Ask the track itself where it came from: after a recovery or a device
+    // being unplugged, videoDeviceId can name a camera we're no longer on.
+    const [oldTrack] = localStream.getVideoTracks();
+    const currentId = oldTrack?.getSettings().deviceId ?? videoDeviceId;
+    const at = currentId ? videoInputIds.indexOf(currentId) : -1;
+    const nextFacing: typeof facingMode = facingMode === 'user' ? 'environment' : 'user';
+
+    // On a handset, "the other camera" is a direction and the device list is a
+    // trap: a modern phone enumerates four or five lenses - wide, ultra-wide,
+    // telephoto, depth - so stepping to the next entry lands on a second front
+    // camera, or on a sensor that isn't a camera at all, and the flip appears
+    // not to work. facingMode asks the platform for the rear camera and lets it
+    // choose which lens that means. A desktop keeps the list, where entries are
+    // genuinely separate devices (a webcam, a capture card) and a direction
+    // would mean nothing.
+    const flipByFacing = hasCoarsePointer();
+    const nextId =
+      !flipByFacing && videoInputIds.length > 1
+        ? videoInputIds[(at + 1) % videoInputIds.length]
+        : null;
+    // What to go back to if the new camera won't open - which is the whole
+    // reason the old one is closed first, below.
+    const previous = { deviceId: videoDeviceId, facing: facingMode };
+
+    /** Open a camera, put it on the wire, and report whether it worked. */
+    const capture = async (target: {
+      deviceId?: string | null;
+      facing: 'user' | 'environment';
+    }) => {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: videoConstraints(target) });
+      const [track] = stream.getVideoTracks();
+      if (!track) {
+        stream.getTracks().forEach((t) => t.stop());
+        return false;
+      }
+      if (!inCall || !localStream) {
+        track.stop();
+        return false;
+      }
+      localStream.getVideoTracks().forEach((t) => {
+        localStream!.removeTrack(t);
+        t.stop();
       });
-      const [newTrack] = newStream.getVideoTracks();
-      if (!newTrack) return;
-      const [oldTrack] = localStream.getVideoTracks();
+      localStream.addTrack(track);
+      // Which way we now point, from the track rather than from the request -
+      // this is what stops the self-view mirroring the back camera.
+      adoptFacing(track, target);
+      // replaceTrack keeps the existing transceiver - no renegotiation needed.
+      publishVideoTrack();
+      return true;
+    };
+
+    switchingCamera = true;
+    try {
+      // Close the camera we're on *before* asking for the other one.
+      //
+      // A phone can only have one camera open at a time. Requesting the back
+      // lens while the front one is still streaming is refused outright -
+      // NotReadableError, or a stream with no track - which is why the button
+      // did nothing at all on a handset while working fine on a laptop, where
+      // two webcams can be open together. The cost is a moment of no picture
+      // and the need to put the old camera back by hand if the new one fails.
       if (oldTrack) {
         localStream.removeTrack(oldTrack);
         oldTrack.stop();
+        publishVideoTrack();
       }
-      localStream.addTrack(newTrack);
-      // replaceTrack keeps the existing transceiver — no renegotiation needed.
-      publishVideoTrack();
-      facingMode = nextFacing;
+
+      if (await capture({ deviceId: nextId, facing: nextFacing })) {
+        // Only recorded once the capture succeeded: a rejected request must not
+        // leave every later re-acquire pointed at a camera we never opened.
+        // The facing is recorded by capture() itself, off the track.
+        videoDeviceId = nextId;
+      } else {
+        throw new Error('no video track from the requested camera');
+      }
     } catch (err) {
       console.warn('[SyncFlix] Failed to switch camera:', err);
+      // The other lens wouldn't open and we've already let go of the one that
+      // did. Take it back rather than leaving the call with no picture.
+      try {
+        await capture(previous);
+      } catch (restoreErr) {
+        console.warn('[SyncFlix] Could not reopen the previous camera:', restoreErr);
+        cameraOn = false;
+      }
+    } finally {
+      switchingCamera = false;
+      emitLocalState();
     }
   };
 
@@ -1045,6 +1898,10 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', onVisibilityChange);
       }
+      if (typeof navigator !== 'undefined') {
+        navigator.mediaDevices?.removeEventListener?.('devicechange', onDeviceChange);
+      }
+      orientationQuery?.removeEventListener?.('change', onOrientationChange);
       remoteStreamHandlers.clear();
       peerStatusHandlers.clear();
       localStateHandlers.clear();

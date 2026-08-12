@@ -1,5 +1,5 @@
 /**
- * Player content script — runs on the streaming site (YouTube, Netflix).
+ * Player content script - runs on the streaming site (YouTube, Netflix).
  *
  * Owns the sync engine:
  *   - Local user actions on the <video> → SYNC_EVENT up to the room page.
@@ -9,7 +9,7 @@
  *     (each snapping to the other's stale position, swapping every heartbeat).
  *   - Drift correction against the host's POSITION_UPDATE heartbeat:
  *       < 0.5 s  tolerated
- *       0.5–3 s  playbackRate nudge (±5 %) until converged — invisible to the
+ *       0.5-3 s  playbackRate nudge (±5 %) until converged - invisible to the
  *                user, and only on platforms that honour playbackRate
  *       > 3 s    hard seek
  *
@@ -22,7 +22,7 @@
  *     flush) and the `seeked` event can land seconds later, well past any short
  *     TTL. The engine then read its own correction as a user seek, broadcast
  *     it, and dragged every peer back to the position it had just left.
- *   - One logical seek emits several element events — `seeked` more than once,
+ *   - One logical seek emits several element events - `seeked` more than once,
  *     plus `pause`/`play` around the buffer flush. Extras beyond the single
  *     registered expectation leaked out as user actions: the pause/play storm.
  *
@@ -46,7 +46,7 @@ import {
 const ADAPTERS: PlatformAdapter[] = [youtubeAdapter, netflixAdapter, primeVideoAdapter];
 
 /**
- * Used only if the manifest injects us somewhere no adapter claims — i.e. the
+ * Used only if the manifest injects us somewhere no adapter claims - i.e. the
  * two host lists have drifted. Finding no video means the engine never
  * attaches, so an unclaimed page is inert rather than synced by a guess.
  */
@@ -270,7 +270,7 @@ function applyRemote({ event, payload }: SyncEventEnvelope): void {
   // resumes.
   if (adBreak()) return;
   // Video-identity gate: a remote event stamped with a different videoId was
-  // recorded on different content — applying its timeline here would corrupt
+  // recorded on different content - applying its timeline here would corrupt
   // playback (e.g. the sender's video ending would seek ours to 0:00). Events
   // without a stamp (older peers) are allowed through.
   const remoteVideoId = payload.videoId;
@@ -349,7 +349,7 @@ function onHostHeartbeat(v: HTMLVideoElement, payload: Record<string, unknown>):
   const abs = Math.abs(drift);
 
   if (!hostPlaying) {
-    // While paused, converge with a plain seek — rate nudges do nothing.
+    // While paused, converge with a plain seek - rate nudges do nothing.
     if (abs > SEEK_TOLERANCE_S) seekTo(v, hostTime);
     endNudge(v);
     return;
@@ -462,7 +462,7 @@ function detach(v: HTMLVideoElement): void {
 
 /**
  * Re-locate the video and re-read its identity. YouTube may replace the
- * element on SPA navigation — or keep the same element but load a different
+ * element on SPA navigation - or keep the same element but load a different
  * video (autoplay/next), which must also trigger a re-announce so peers stop
  * applying our old-video timeline.
  */
@@ -487,7 +487,7 @@ window.setInterval(checkVideo, VIDEO_POLL_MS);
 
 // Report the real player position up to the page every second. On the host it
 // feeds the room heartbeat; on viewers it drives the drift display. Silent
-// during an ad — that position belongs to the ad's timeline, and broadcasting
+// during an ad - that position belongs to the ad's timeline, and broadcasting
 // it would seek every peer into their own ad slot.
 window.setInterval(() => {
   pollAdState();
