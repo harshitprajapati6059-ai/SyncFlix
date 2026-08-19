@@ -385,10 +385,21 @@ export default function Globe({
     const loadWorldData = async () => {
       try {
         setIsLoading(true);
-        const response = await fetch(
-          'https://raw.githubusercontent.com/martynafford/natural-earth-geojson/refs/heads/master/50m/physical/ne_50m_land.json'
-        );
-        if (!response.ok) throw new Error('Failed to load land data');
+        // Served from our own origin rather than fetched from raw.githubusercontent
+        // on every page load, which is what used to leave the hero showing
+        // "Error loading Earth visualization" to anyone whose network was having
+        // a bad moment with GitHub. raw.githubusercontent is a source viewer, not
+        // an asset host: it rate-limits, it caches for five minutes, and it is
+        // reachable unevenly from some ISPs - so an outage there became an
+        // outage on our landing page, for a file that never changes.
+        //
+        // The copy in public/geo is the same Natural Earth 50m land data with
+        // coordinates rounded to three decimals, which is a hundred metres or so
+        // and comfortably under a pixel at any size this globe is drawn: 1.2MB on
+        // disk, ~220KB over the wire once Netlify compresses it, and cached by
+        // the browser like any other static asset.
+        const response = await fetch('/geo/ne_50m_land.json');
+        if (!response.ok) throw new Error(`Failed to load land data (${response.status})`);
         const landFeatures = await response.json();
 
         while (continentOutlineGroup.children.length > 0) {
@@ -591,6 +602,9 @@ export default function Globe({
         canvas.style.visibility = 'visible';
         setIsLoading(false);
       } catch (err) {
+        // Logged as well as shown: the panel can only say that something went
+        // wrong, and which thing it was is the whole of what makes it fixable.
+        console.warn('[SyncFlix] Globe: could not build the land map:', err);
         setError('Failed to load land map data');
         setIsLoading(false);
       }
