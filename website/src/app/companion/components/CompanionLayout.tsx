@@ -78,7 +78,9 @@ export default function CompanionLayout() {
       );
     }
     if (id === 'people' && peopleCount > 0) {
-      return <span className="text-[10px] font-mono-data text-muted-foreground">{peopleCount}</span>;
+      return (
+        <span className="text-[10px] font-mono-data text-muted-foreground">{peopleCount}</span>
+      );
     }
     return null;
   };
@@ -130,7 +132,7 @@ export default function CompanionLayout() {
       </nav>
 
       <div className="flex-1 min-h-0 overflow-hidden">
-        {tab === 'call' && <VideoCallPanel />}
+        {tab === 'call' && <VideoCallPanel docked />}
         {tab === 'chat' && <ChatPanel />}
         {tab === 'people' && <UsersPanel />}
       </div>

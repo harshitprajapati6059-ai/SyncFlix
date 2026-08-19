@@ -45,7 +45,7 @@ import type {
 } from '@/types/room';
 import { extractMentionIds } from '@/utils/mentions';
 import { createRealtimeChannel, type RealtimeChannel } from '@/services/realtimeService';
-import { createCallManager, type CallManager } from '@/services/webrtc';
+import { createCallManager, type CallManager, type JoinPreferences } from '@/services/webrtc';
 import {
   connectExtensionBridge,
   sendSyncEventToExtension,
@@ -117,7 +117,12 @@ interface RoomContextValue extends RoomContextState {
   videoCallState: VideoCallState;
   /** Live remote streams keyed by userId, for rendering video tiles. */
   remoteStreams: Record<string, MediaStream>;
-  joinCall: () => void;
+  /**
+   * Enter the call. Preferences are for *resuming* one - the sidebar handover
+   * passes the camera and mic it left the room tab with; an ordinary join
+   * passes nothing and gets both.
+   */
+  joinCall: (prefs?: JoinPreferences) => void;
   leaveCall: () => void;
   toggleCamera: () => void;
   toggleMic: () => void;
@@ -181,6 +186,30 @@ interface RoomProviderProps {
    * would walk into the room as a stranger, alongside the person it *is*.
    */
   identityOverride?: SessionIdentity | null;
+  /**
+   * A call to walk back into as soon as the room is live, with the camera and
+   * mic it was left on.
+   *
+   * Only the docked sidebar passes it, and only when the room tab handed a call
+   * over: media cannot move between documents, so the call has to be closed in
+   * the tab and opened again in the frame. Doing that by hand - watching your
+   * own tile disappear and hunting for "Join call" in a panel that just
+   * appeared - is the seam this closes.
+   */
+  resumeCall?: JoinPreferences | null;
+  /**
+   * Flipped to true, during render, by whoever is about to unmount this
+   * provider because the docked sidebar has taken the room over.
+   *
+   * A handover is not a departure. The sidebar runs under this document's own
+   * userId, so by the time this unmounts the seat it is about to tidy up after
+   * belongs to somebody who is still in the room - and quite possibly already
+   * on the call. Announcing a goodbye on it, or writing `inCall: false` to it,
+   * is this tab telling the room that the person in the sidebar has left. A
+   * ref rather than a prop value because the only place left to act on it is
+   * the unmount cleanup below, which runs after that render.
+   */
+  handoffRef?: React.RefObject<boolean>;
 }
 
 /** How often the host broadcasts its position, in ms. */
@@ -413,6 +442,8 @@ export function RoomProvider({
   roomCode,
   isHost = false,
   identityOverride = null,
+  resumeCall = null,
+  handoffRef,
 }: RoomProviderProps) {
   const code = roomCode ?? '------';
 
@@ -981,7 +1012,16 @@ export function RoomProvider({
       unsubRemoteStream();
       unsubPeerStatus();
       unsubBandwidthSafeguard();
-      callManager.destroy();
+      // Handing the room to the sidebar rather than leaving it: the seat stays
+      // occupied by the same person, so it must be let go of in silence. See
+      // RoomProviderProps.handoffRef and RealtimeChannel.releasePresence.
+      // Reading the ref *at cleanup time* is the entire point: the render that
+      // set it is the one that unmounted us, so the stale-ref lint is exactly
+      // backwards here.
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+      const handedOff = handoffRef?.current === true;
+      if (handedOff) channel.releasePresence();
+      callManager.destroy({ silent: handedOff });
       callManagerRef.current = null;
       channel.disconnect();
       channelRef.current = null;
@@ -995,6 +1035,42 @@ export function RoomProvider({
     const inCallIds = presenceUsers.filter((u) => u.inCall).map((u) => u.userId);
     callManagerRef.current?.syncPeers(inCallIds);
   }, [presenceUsers]);
+
+  /**
+   * Leave the call when this document is being torn down for good.
+   *
+   * The docked sidebar is why this exists. It is an iframe, and closing the
+   * panel removes it outright - there is no navigation, no click inside it to
+   * hang up on, and React unmount effects don't run on a frame that has been
+   * detached. The connections die anyway, but silently: everyone else is left
+   * holding a peer for someone who is no longer there, staring at the last
+   * frame of them until a watchdog eventually rebuilds it. Sending the goodbye
+   * here turns that into an ordinary departure.
+   *
+   * `persisted` is the guard that keeps this from firing on a page merely being
+   * put away - a backgrounded tab going into the back/forward cache can be
+   * restored with its call intact, and hanging up on it would be wrong.
+   */
+  useEffect(() => {
+    const onPageHide = (event: PageTransitionEvent) => {
+      if (event.persisted) return;
+      callManagerRef.current?.leave();
+    };
+    window.addEventListener('pagehide', onPageHide);
+    return () => window.removeEventListener('pagehide', onPageHide);
+  }, []);
+
+  // ─── Walking back into a handed-over call ──────────────────────────────────
+  // Guarded by a ref rather than by the call state: this must fire exactly once
+  // per mount, so hanging up in the sidebar afterwards is final and doesn't
+  // simply put us straight back on the call.
+  const resumedCall = useRef(false);
+  useEffect(() => {
+    if (!resumeCall || resumedCall.current) return;
+    if (connectionStatus !== 'connected') return;
+    resumedCall.current = true;
+    void callManagerRef.current?.join(resumeCall);
+  }, [resumeCall, connectionStatus]);
 
   // A pin on someone who has left the call would otherwise hold the whole
   // speaker view open around an empty tile.
@@ -1202,8 +1278,8 @@ export function RoomProvider({
 
   // ─── Video call plumbing ─────────────────────────────────────────────────────
 
-  const joinCall = useCallback(() => {
-    void callManagerRef.current?.join();
+  const joinCall = useCallback((prefs?: JoinPreferences) => {
+    void callManagerRef.current?.join(prefs);
   }, []);
 
   const leaveCall = useCallback(() => {
@@ -1367,6 +1443,11 @@ export function RoomProvider({
   }, [room.code]);
 
   const leaveRoom = useCallback(() => {
+    // Before the channel goes: the goodbye that tells everyone to drop our
+    // tile travels on it, and a disconnected channel has nothing to send it
+    // with. Without this, leaving mid-call left a frozen tile on every other
+    // screen until their watchdogs gave up on a connection nobody was on.
+    callManagerRef.current?.leave();
     channelRef.current?.disconnect();
     channelRef.current = null;
     // Deliberate exit, not a reload - drop everything pinned to this room so

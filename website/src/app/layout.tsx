@@ -21,6 +21,12 @@ const geistMono = Geist_Mono({
 export const viewport: Viewport = {
   width: 'device-width',
   initialScale: 1,
+  // Lets the page fill the display on notched phones, which is also what makes
+  // env(safe-area-inset-*) report anything other than zero. Everything that
+  // touches an edge - the room header, the mobile tab bar - pads itself from
+  // those insets, so this is what stops the notch and the home indicator
+  // sitting on top of the UI rather than beside it.
+  viewportFit: 'cover',
 };
 
 export const metadata: Metadata = {
@@ -70,13 +76,6 @@ export default function RootLayout({
             },
           }}
         />
-
-        <script
-          type="module"
-          async
-          src="https://static.rocket.new/rocket-web.js?_cfg=https%3A%2F%2Fsyncflix2785back.builtwithrocket.new&_be=https%3A%2F%2Fappanalytics.rocket.new&_v=0.1.19"
-        />
-        <script type="module" defer src="https://static.rocket.new/rocket-shot.js?v=0.0.2" />
       </body>
     </html>
   );

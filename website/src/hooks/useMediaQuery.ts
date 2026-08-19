@@ -39,3 +39,31 @@ export function useMediaQuery(query: string): boolean {
 export function useIsTouchDevice(): boolean {
   return useMediaQuery('(pointer: coarse) and (hover: none)');
 }
+
+const TOUCH_QUERY = '(pointer: coarse) and (hover: none)';
+
+/**
+ * The same test, but able to say "not known yet".
+ *
+ * useIsTouchDevice answers false until the effect runs, which is the right
+ * default for hiding something: the control simply appears a paint later. It is
+ * the wrong default for deciding whether to *load* something, because false
+ * reads as "this is a desktop, fetch the WebGL" on the one render that happens
+ * before we can tell - and by then the download has started on the phone we
+ * were trying to spare.
+ *
+ * undefined means undecided, so a caller can hold off rather than guess.
+ */
+export function useIsTouchDeviceResolved(): boolean | undefined {
+  const [isTouch, setIsTouch] = useState<boolean | undefined>(undefined);
+
+  useEffect(() => {
+    const mql = window.matchMedia(TOUCH_QUERY);
+    const onChange = () => setIsTouch(mql.matches);
+    onChange();
+    mql.addEventListener('change', onChange);
+    return () => mql.removeEventListener('change', onChange);
+  }, []);
+
+  return isTouch;
+}

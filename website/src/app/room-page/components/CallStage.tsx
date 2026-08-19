@@ -24,7 +24,10 @@
  */
 
 import React, { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Maximize2, Minimize2 } from 'lucide-react';
 import { useRoom } from '@/context/RoomContext';
+import { useElementSize, type Size } from '@/hooks/useElementSize';
+import { useSpeaking } from '@/hooks/useSpeaking';
 import {
   FlipCameraButton,
   LocalTile,
@@ -42,6 +45,14 @@ const MIN_CELL_H = 96;
 const MIN_CELL_W = 124;
 /** Widest a surface can be and still be treated as a narrow column. */
 const WIDE_STAGE = 880;
+/**
+ * The easing everything on the stage moves with.
+ *
+ * A single overshoot-free ease-out, used for the self-view growing, the corner
+ * snap and the tile transitions alike, so the surface reads as one thing
+ * settling rather than four separate animations that happen to be running.
+ */
+const MOTION = 'cubic-bezier(0.22, 1, 0.36, 1)';
 
 const clamp = (value: number, min: number, max: number) =>
   Math.min(Math.max(value, min), Math.max(min, max));
@@ -49,44 +60,6 @@ const clamp = (value: number, min: number, max: number) =>
 interface Point {
   x: number;
   y: number;
-}
-
-interface Size {
-  width: number;
-  height: number;
-}
-
-/**
- * The element's own box, kept up to date.
- *
- * Read before paint so the first frame is already laid out - a grid that has to
- * wait for an effect to learn its size would flash a one-column stack first.
- * The observer is taken from the element's own window because this component
- * also renders inside the picture-in-picture document, which is a different one.
- */
-function useElementSize(ref: React.RefObject<HTMLElement | null>): Size {
-  const [size, setSize] = useState<Size>({ width: 0, height: 0 });
-
-  useLayoutEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    const measure = () => {
-      const { width, height } = el.getBoundingClientRect();
-      setSize((prev) =>
-        Math.abs(prev.width - width) < 1 && Math.abs(prev.height - height) < 1
-          ? prev
-          : { width, height }
-      );
-    };
-    measure();
-    const Observer = el.ownerDocument.defaultView?.ResizeObserver ?? window.ResizeObserver;
-    if (!Observer) return;
-    const observer = new Observer(measure);
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, [ref]);
-
-  return size;
 }
 
 interface Grid {
@@ -97,13 +70,37 @@ interface Grid {
 }
 
 /**
+ * How far a cell may be from the shape a face wants before the grid refuses to
+ * stretch it any further and leaves the space empty instead.
+ *
+ * Deliberately the same number as the fit rule's `MAX_COVER_ZOOM`, because they
+ * are the same question asked at the two ends of the same problem. A cell inside
+ * this band can be filled by cropping and nobody notices; a cell outside it
+ * cannot, so the tile letterboxes and the stretch bought nothing but bars. Once
+ * the grid refuses to leave the band, the two rules agree by construction: every
+ * cell it produces is one the frame can fill.
+ *
+ * With the phone's square target that band is 0.71 to 1.4, which is exactly the
+ * span from a portrait 3:4 capture to a landscape 4:3 one - the two shapes a
+ * camera actually sends.
+ */
+const MAX_CELL_SKEW = 1.4;
+
+/**
  * The arrangement that shows the most of each person.
  *
- * Every column count is tried and scored on the area of one cell, discounted by
- * how much of a `targetAspect` frame survives being cropped into a cell of that
- * shape. Area alone would stack four people into one tall column on a phone -
- * technically the largest cells, but four letterbox slits. The discount is a
- * square root because cropping the sides off a face costs less than halving it.
+ * Every column count is tried, the cell it would produce is pulled back inside
+ * the band above, and the one with the largest cell left over wins. Two things
+ * fall out of that:
+ *
+ * A tall phone stops slicing people into letterbox bands. Four people on a
+ * 9:19.5 screen divide into four full-width strips almost twice as wide as they
+ * are tall; trimmed to the band they become four cells with dead space down
+ * each side, which is space nobody was seeing anything in anyway.
+ *
+ * And the arrangement stays chosen by measurement rather than by breakpoint -
+ * four people land as four squares on an iPad, four wide 16:9 tiles on a
+ * monitor, and a stack on a phone, without any of those being written down.
  */
 function bestGrid(
   count: number,
@@ -112,17 +109,22 @@ function bestGrid(
   gap: number,
   targetAspect: number
 ): Grid {
+  const minAspect = targetAspect / MAX_CELL_SKEW;
+  const maxAspect = targetAspect * MAX_CELL_SKEW;
   let best: Grid = { cols: 1, rows: count, cellW: width, cellH: height / count };
   let bestScore = -1;
 
   for (let cols = 1; cols <= count; cols++) {
     const rows = Math.ceil(count / cols);
-    const cellW = (width - gap * (cols - 1)) / cols;
-    const cellH = (height - gap * (rows - 1)) / rows;
-    if (cellW <= 0 || cellH <= 0) continue;
-    const aspect = cellW / cellH;
-    const kept = Math.min(aspect, targetAspect) / Math.max(aspect, targetAspect);
-    const score = cellW * cellH * Math.sqrt(kept);
+    const slotW = (width - gap * (cols - 1)) / cols;
+    const slotH = (height - gap * (rows - 1)) / rows;
+    if (slotW <= 0 || slotH <= 0) continue;
+    // Shrink the cell inside its slot until it is back in the band - never grow
+    // it, which would put the tiles back on top of each other.
+    const aspect = slotW / slotH;
+    const cellW = aspect > maxAspect ? slotH * maxAspect : slotW;
+    const cellH = aspect < minAspect ? slotW / minAspect : slotH;
+    const score = cellW * cellH;
     if (score > bestScore) {
       bestScore = score;
       best = { cols, rows, cellW, cellH };
@@ -148,7 +150,19 @@ function useCornerDrag(
   active: boolean,
   /** Space at the bottom the tile must stay clear of, e.g. the control bar. */
   bottomInset: number,
-  stageSize: Size
+  stageSize: Size,
+  /**
+   * A press that ended without travelling. The same gesture cannot be both, so
+   * the drag is what decides which it was: it already knows whether the finger
+   * moved past the slop, and the caller would have to re-derive it.
+   */
+  onTap: () => void,
+  /**
+   * Changes whenever the tile itself is resized, so the corner it is parked in
+   * is re-clamped - a tile that doubles in size while resting in the bottom
+   * corner would otherwise hang off two edges of the stage.
+   */
+  tileKey: unknown
 ) {
   const [pos, setPos] = useState<Point | null>(null);
   const [dragging, setDragging] = useState(false);
@@ -190,7 +204,7 @@ function useCornerDrag(
         ? { x: clamp(prev.x, b.minX, b.maxX), y: clamp(prev.y, b.minY, b.maxY) }
         : { x: b.maxX, y: b.maxY }
     );
-  }, [active, bounds, stageSize.width, stageSize.height]);
+  }, [active, bounds, stageSize.width, stageSize.height, tileKey]);
 
   const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!pos) return;
@@ -230,7 +244,10 @@ function useCornerDrag(
   const onPointerUp = () => {
     const moved = grab.current?.moved;
     grab.current = null;
-    if (!moved) return;
+    if (!moved) {
+      onTap();
+      return;
+    }
     setDragging(false);
     const b = bounds();
     if (!b) return;
@@ -242,6 +259,14 @@ function useCornerDrag(
     });
   };
 
+  // A cancelled pointer is not a tap - the browser took the gesture away (a
+  // scroll took over, the window lost focus), and growing the self-view because
+  // of it would be the one thing the user did not ask for.
+  const onPointerCancel = () => {
+    grab.current = null;
+    setDragging(false);
+  };
+
   return {
     pos,
     dragging,
@@ -249,7 +274,7 @@ function useCornerDrag(
       onPointerDown,
       onPointerMove,
       onPointerUp,
-      onPointerCancel: onPointerUp,
+      onPointerCancel,
     },
   };
 }
@@ -276,6 +301,17 @@ interface CallStageProps {
    * screen doing the same job.
    */
   showFlipOnSelf?: boolean;
+  /**
+   * Size the floating self-view generously.
+   *
+   * For the sidebar docked beside a film, which is the one surface where the
+   * default is wrong twice over. It is narrow, so a fraction tuned for a phone
+   * comes out around 115px - a thumbnail you cannot read your own framing in;
+   * and it is the only surface with nowhere else to show you yourself, since
+   * everything that would have (the maximised call, picture-in-picture) belongs
+   * to a room tab that has stood down.
+   */
+  prominentSelf?: boolean;
   /** Called when something on the stage is touched, so a host can keep its controls up. */
   onInteract?: () => void;
 }
@@ -285,10 +321,18 @@ export default function CallStage({
   bottomInset = 12,
   chromeVisible = true,
   showFlipOnSelf = false,
+  prominentSelf = false,
   onInteract,
 }: CallStageProps) {
-  const { users, currentUser, remoteStreams, videoCallState, pinnedUserId, callReactions } =
-    useRoom();
+  const {
+    users,
+    currentUser,
+    remoteStreams,
+    videoCallState,
+    pinnedUserId,
+    callReactions,
+    getLocalCallStream,
+  } = useRoom();
 
   const stageRef = useRef<HTMLDivElement>(null);
   const selfRef = useRef<HTMLDivElement>(null);
@@ -307,6 +351,24 @@ export default function CallStage({
     [users, currentUser?.userId]
   );
 
+  // Who is talking. Keyed by user id, plus our own stream under a key no user
+  // id can collide with, so one meter covers the whole call.
+  const speakingStreams = useMemo(() => {
+    const map: Record<string, MediaStream | null> = { self: getLocalCallStream() };
+    remotes.forEach((u) => {
+      map[u.userId] = remoteStreams[u.userId] ?? null;
+    });
+    return map;
+    // remoteStreams is replaced wholesale when a peer's stream arrives, so its
+    // identity is the signal; videoCallState.inCall covers our own arriving.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [remotes, remoteStreams, videoCallState.inCall, videoCallState.mediaEpoch]);
+  const speaking = useSpeaking(speakingStreams, videoCallState.inCall);
+  // Nobody is told they are talking while their own mic is off - the meter
+  // still hears the room through a muted track's last moments, and a ring that
+  // lights while you are muted is precisely the wrong thing to tell you.
+  const selfSpeaking = speaking.self && videoCallState.micOn;
+
   // What the stage is for, in priority order: someone you pinned, then whoever
   // is putting a screen up - the thing everyone came to look at - and finally a
   // one-to-one call, where the other person *is* the call.
@@ -315,26 +377,117 @@ export default function CallStage({
   const spotlight = pinnedUser ?? sharingUser ?? (remotes.length === 1 ? remotes[0] : undefined);
   const strip = spotlight ? remotes.filter((u) => u.userId !== spotlight.userId) : [];
 
-  // Your camera floats over the person on the stage. In the grid it is a tile
-  // like everyone else's, which is the point of a grid: nobody is covering
-  // anybody. Alone, it *is* the stage.
-  const selfFloats = Boolean(spotlight);
-  const { pos, dragging, handlers } = useCornerDrag(
-    stageRef,
-    selfRef,
-    selfFloats,
-    bottomInset,
-    size
-  );
+  /**
+   * Tapped open, the self-view grows to about the size of a held phone.
+   *
+   * A floating preview is sized to be ignorable, which is right until the
+   * moment you want to check something in it - your framing, what is behind
+   * you, whether the back camera is pointed where you think it is. Every phone
+   * call app answers that with the same gesture, so a tap on the tile grows it
+   * and a second tap puts it back. It stays where it was parked either way: the
+   * corner is where you left it, and having it jump across the screen to grow
+   * would be the app deciding it knows better.
+   */
+  const [selfExpanded, setSelfExpanded] = useState(false);
 
   const portraitStage = height > width;
   const wide = width >= WIDE_STAGE && width > height;
   const gap = immersive ? 6 : 8;
   const pad = immersive ? 6 : 10;
 
+  // ─── Spotlight shape ─────────────────────────────────────────────────────
+  // One person takes the surface and everyone else shrinks to a strip.
+  //
+  // A wide surface gives the strip a column of its own down the side, which is
+  // where Meet puts it. Anywhere narrower it lies over the top edge instead:
+  // taking a column out of a phone would leave the spotlight too thin to be
+  // worth having - and on a surface with its own scroll and its own control bar
+  // (the sidebar, picture-in-picture) it sits above in normal flow, covering
+  // nobody.
+  const stripBeside = Boolean(spotlight) && strip.length > 0 && wide;
+  // Edge to edge, no border, no label of its own - only where the surface has
+  // been given over to the call entirely.
+  const spotlightFullBleed = Boolean(spotlight) && immersive && !stripBeside;
+
+  // Your camera floats over the person on the stage. In the grid it is a tile
+  // like everyone else's, which is the point of a grid: nobody is covering
+  // anybody. Alone, it *is* the stage.
+  //
+  // And where the strip has a column of its own - a wide desktop - it goes in
+  // the strip instead, at the top. There is no longer anything to be gained by
+  // floating: the column is right there, it is already the place the eye looks
+  // for everyone who isn't on the stage, and a tile floating over its bottom
+  // corner would be covering the strip rather than the spotlight.
+  const selfInStrip = stripBeside;
+  const selfFloats = Boolean(spotlight) && !selfInStrip;
+  // Collapse it whenever it stops floating, so it never comes back expanded
+  // from a call three people ago, or from the last time the window was wide.
+  if (!selfFloats && selfExpanded) setSelfExpanded(false);
+
+  // ─── The floating self-view's box ────────────────────────────────────────
+  //
+  // Cut to the shape of the frame the camera is actually sending rather than to
+  // an assumed one. Assuming it was the guaranteed way to be wrong: what a
+  // camera is asked for and what it hands back are routinely different shapes,
+  // and a 9:16 box with a 16:9 picture in it is either black down both sides
+  // or - cropped to fill - magnified onto the middle of a face. Sized from the
+  // measurement, the picture fills the box exactly and neither happens. Until
+  // the first frame is decoded, the surface's own orientation is the better
+  // guess.
+  const selfAspect = localAspect ?? (portraitStage ? 9 / 16 : 16 / 9);
+  // Collapsed, it is sized to be ignorable; expanded, to be looked at - about
+  // the size a phone is held at, and still leaving most of the person you are
+  // talking to visible behind it.
+  //
+  // A prominent self-view is the same two shapes moved up a band - see
+  // `prominentSelf`. Still a fraction rather than a floor, because the sidebar
+  // is resizable from 300px to 640px and a floor generous at 380 would be more
+  // than half the surface at 300.
+  const selfShape = selfExpanded
+    ? {
+        frac: prominentSelf ? 0.78 : portraitStage ? 0.62 : 0.34,
+        min: prominentSelf ? 200 : 150,
+        max: prominentSelf ? 380 : portraitStage ? 320 : 440,
+        heightFrac: prominentSelf ? 0.58 : 0.6,
+      }
+    : {
+        frac: prominentSelf ? 0.46 : portraitStage ? 0.3 : 0.19,
+        min: prominentSelf ? 132 : 84,
+        max: prominentSelf ? 240 : portraitStage ? 152 : 208,
+        heightFrac: 0.34,
+      };
+
+  let selfW = Math.min(
+    clamp(width * selfShape.frac, selfShape.min, selfShape.max),
+    Math.max(64, width - SELF_MARGIN * 2)
+  );
+  let selfH = selfW / selfAspect;
+  // The height cap takes the width down with it - the whole point is that the
+  // box and the picture are the same shape.
+  const selfMaxH = Math.max(72, height * selfShape.heightFrac);
+  if (selfH > selfMaxH) {
+    selfH = selfMaxH;
+    selfW = selfMaxH * selfAspect;
+  }
+
+  const onSelfTap = useCallback(() => {
+    onInteract?.();
+    setSelfExpanded((open) => !open);
+  }, [onInteract]);
+
+  const { pos, dragging, handlers } = useCornerDrag(
+    stageRef,
+    selfRef,
+    selfFloats,
+    bottomInset,
+    size,
+    onSelfTap,
+    `${Math.round(selfW)}x${Math.round(selfH)}`
+  );
+
   const remoteTile = (
     u: (typeof remotes)[number],
-    props: { variant?: TileVariant; aspectClass?: string }
+    props: { variant?: TileVariant; aspectClass?: string; backdrop?: boolean }
   ) => (
     <RemoteTile
       key={`stage-${u.userId}`}
@@ -345,6 +498,7 @@ export default function CallStage({
       screenSharing={u.screenSharing}
       stream={remoteStreams[u.userId]}
       connectionStatus={videoCallState.peers[u.userId]}
+      speaking={Boolean(speaking[u.userId]) && u.micOn !== false}
       {...props}
     />
   );
@@ -355,10 +509,10 @@ export default function CallStage({
   const soloBody = () => (
     <>
       {immersive ? (
-        <LocalTile variant="stage" onAspectChange={handleLocalAspect} />
+        <LocalTile variant="stage" onAspectChange={handleLocalAspect} backdrop />
       ) : (
         <div className="h-full w-full p-2.5">
-          <LocalTile variant="fill" onAspectChange={handleLocalAspect} />
+          <LocalTile variant="fill" onAspectChange={handleLocalAspect} backdrop />
         </div>
       )}
       <div
@@ -382,22 +536,18 @@ export default function CallStage({
   );
 
   // ─── Spotlight ───────────────────────────────────────────────────────────
-  // One person takes the surface and everyone else shrinks to a strip.
-  //
-  // A wide surface gives the strip a column of its own down the side, which is
-  // where Meet puts it. Anywhere narrower it lies over the top edge instead:
-  // taking a column out of a phone would leave the spotlight too thin to be
-  // worth having - and on a surface with its own scroll and its own control bar
-  // (the sidebar, picture-in-picture) it sits above in normal flow, covering
-  // nobody.
-  const stripBeside = Boolean(spotlight) && strip.length > 0 && wide;
-  // Edge to edge, no border, no label of its own - only where the surface has
-  // been given over to the call entirely.
-  const spotlightFullBleed = Boolean(spotlight) && immersive && !stripBeside;
-
+  // One person takes the surface and everyone else shrinks to a strip. Which
+  // shape that strip takes was decided above, next to where the self-view found
+  // out whether it is joining it.
   const spotlightBody = () => {
     if (!spotlight) return null;
-    const tile = remoteTile(spotlight, { variant: spotlightFullBleed ? 'stage' : 'fill' });
+    // The spotlight is the one tile that gets the blurred fill: it is the only
+    // one big enough for bars to be worth avoiding, and the only one there is
+    // ever exactly one of, which is what keeps the cost of the blur bounded.
+    const tile = remoteTile(spotlight, {
+      variant: spotlightFullBleed ? 'stage' : 'fill',
+      backdrop: true,
+    });
 
     if (strip.length === 0) {
       return spotlightFullBleed ? tile : <div className="h-full w-full p-2.5">{tile}</div>;
@@ -434,6 +584,18 @@ export default function CallStage({
             stripBeside ? 'w-44 flex-col overflow-y-auto' : 'h-20 overflow-x-auto'
           }`}
         >
+          {/* You go at the top of the column, where a strip is a list of
+              everyone not on the stage and leaving yourself out of it would be
+              the one gap in that list. */}
+          {selfInStrip && (
+            <div className="shrink-0 aspect-video w-full">
+              <LocalTile
+                variant="fill"
+                onAspectChange={handleLocalAspect}
+                speaking={selfSpeaking}
+              />
+            </div>
+          )}
           {strip.map((u) => (
             <div
               key={`strip-${u.userId}`}
@@ -462,7 +624,7 @@ export default function CallStage({
     const overflows = grid.cellH < MIN_CELL_H || grid.cellW < MIN_CELL_W;
 
     const tiles = [
-      <LocalTile key="stage-self" variant="fill" />,
+      <LocalTile key="stage-self" variant="fill" speaking={selfSpeaking} />,
       ...remotes.map((u) => remoteTile(u, { variant: 'fill' })),
     ];
 
@@ -498,12 +660,19 @@ export default function CallStage({
     const lastRowStart = count - leftover;
     const offset = grid.cols - leftover + 1;
 
+    // Tracks are the cell size bestGrid settled on rather than a share of the
+    // surface, and the whole block is centred in what's left. This is where the
+    // grid's refusal to stretch becomes visible: the dead space it declined to
+    // fill ends up split evenly around the tiles instead of inside them.
     return (
       <div
-        className="h-full w-full grid"
+        className="h-full w-full grid justify-center content-center"
         style={{
-          gridTemplateColumns: `repeat(${grid.cols * 2}, minmax(0, 1fr))`,
-          gridTemplateRows: `repeat(${grid.rows}, minmax(0, 1fr))`,
+          // Half-tracks, minus the gap that will be drawn between them: a tile
+          // spans two of these plus the gap in the middle, which comes back out
+          // to exactly cellW.
+          gridTemplateColumns: `repeat(${grid.cols * 2}, ${Math.max(0, (grid.cellW - gap) / 2)}px)`,
+          gridTemplateRows: `repeat(${grid.rows}, ${grid.cellH}px)`,
           gap,
           padding: pad,
         }}
@@ -523,26 +692,6 @@ export default function CallStage({
     );
   };
 
-  // The floating self-view, cut to the shape of the frame the camera is
-  // actually sending rather than to an assumed one.
-  //
-  // Assuming it was the guaranteed way to be wrong: a phone asked for a
-  // portrait capture often answers with a landscape frame, and a 9:16 box with a
-  // 16:9 picture in it is either black down both sides or - cropped to fill -
-  // magnified onto the middle of a face. Sized from the measurement, the
-  // picture fills the box exactly and neither happens. Until the first frame is
-  // decoded, the surface's own orientation is the better guess.
-  const selfAspect = localAspect ?? (portraitStage ? 9 / 16 : 16 / 9);
-  const selfMaxH = Math.max(72, height * 0.34);
-  let selfW = clamp(width * (portraitStage ? 0.3 : 0.19), 84, portraitStage ? 152 : 208);
-  let selfH = selfW / selfAspect;
-  // The height cap takes the width down with it - the whole point is that the
-  // box and the picture are the same shape.
-  if (selfH > selfMaxH) {
-    selfH = selfMaxH;
-    selfW = selfMaxH * selfAspect;
-  }
-
   const body = spotlight ? spotlightBody() : remotes.length === 0 ? soloBody() : gridBody();
 
   return (
@@ -558,27 +707,60 @@ export default function CallStage({
 
       {/* Your own camera, floating over whoever is on the stage - the
           arrangement that gives the person you're talking to the whole surface.
-          Only ever a preview, so it is the one thing allowed to cover someone. */}
+          Only ever a preview, so it is the one thing allowed to cover someone.
+
+          Drag it anywhere, tap it to grow it. Both live on the same element and
+          the same pointer sequence, which is why the drag decides between them
+          (see useCornerDrag): a finger that travelled was a drag, one that
+          didn't was a tap. */}
       {selfFloats && width > 0 && (
         <div
           ref={selfRef}
           {...handlers}
           onClick={(e) => e.stopPropagation()}
+          role="button"
+          tabIndex={0}
+          aria-expanded={selfExpanded}
+          aria-label={selfExpanded ? 'Shrink your camera' : 'Enlarge your camera'}
+          onKeyDown={(e) => {
+            if (e.key !== 'Enter' && e.key !== ' ') return;
+            e.preventDefault();
+            onSelfTap();
+          }}
           style={{
             width: selfW,
             height: selfH,
             ...(pos ? { left: pos.x, top: pos.y } : { right: SELF_MARGIN, bottom: bottomInset }),
+            // While the finger is down the tile must track it exactly; a
+            // transition on left/top would make it lag behind by its own
+            // duration, which reads as the tile being stuck to treacle.
+            transition: dragging
+              ? `width 260ms ${MOTION}, height 260ms ${MOTION}`
+              : `width 260ms ${MOTION}, height 260ms ${MOTION}, left 260ms ${MOTION}, top 260ms ${MOTION}`,
           }}
           className={`absolute z-20 rounded-2xl overflow-hidden shadow-xl shadow-black/40 ring-1 ring-white/15 touch-none select-none ${
-            dragging ? 'cursor-grabbing' : 'cursor-grab transition-[left,top] duration-200 ease-out'
-          }`}
+            dragging ? 'cursor-grabbing scale-[1.03]' : 'cursor-grab'
+          } ${selfSpeaking ? 'ring-2 ring-primary' : ''}`}
         >
-          <LocalTile variant="stage" onAspectChange={handleLocalAspect} />
+          <LocalTile
+            variant="stage"
+            onAspectChange={handleLocalAspect}
+            backdrop
+            bare={!selfExpanded}
+          />
+
+          {/* The hint that this is a thing you can tap. It says which way the
+              tap goes, so the gesture is discoverable without being explained. */}
+          <span className="absolute top-1.5 left-1.5 w-6 h-6 rounded-full flex items-center justify-center bg-black/45 text-white/90 backdrop-blur-sm pointer-events-none">
+            {selfExpanded ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
+          </span>
+
           {/* Flipping the camera lives on the preview it changes, where Meet
               puts it too. Only where the control bar has no room for it. */}
           {showFlipOnSelf && (
             <FlipCameraButton
-              className="absolute bottom-1.5 right-1.5 w-8 h-8"
+              className={`absolute bottom-1.5 right-1.5 ${selfExpanded ? 'w-10 h-10' : 'w-8 h-8'}`}
+              iconSize={selfExpanded ? 16 : 14}
               onInteract={onInteract}
             />
           )}

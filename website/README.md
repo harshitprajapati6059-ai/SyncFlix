@@ -34,13 +34,49 @@ Create `website/.env.local`:
 NEXT_PUBLIC_SUPABASE_URL=https://<project-ref>.supabase.co
 NEXT_PUBLIC_SUPABASE_ANON_KEY=<anon-key>
 
-# Optional - TURN relay for video calls. Without one, peers behind symmetric
-# NAT (common on mobile networks) can't connect. Falls back to the free public
-# OpenRelay service when unset. Comma-separate multiple URLs.
-NEXT_PUBLIC_TURN_URL=turn:turn.example.com:3478
-NEXT_PUBLIC_TURN_USERNAME=<username>
-NEXT_PUBLIC_TURN_CREDENTIAL=<credential>
+# Strongly recommended - a TURN relay for video calls.
+#
+# STUN alone cannot get through symmetric NAT, which is what essentially every
+# mobile carrier hands out (and what some routers do to guest networks). Two
+# devices on different networks - a phone on mobile data and a computer at home
+# is the everyday case - then have no path to each other at all: both ends sit
+# on "Connecting…" indefinitely. Same-network calls work without any of this.
+#
+# Pick ONE of the three below. They are read server-side by /api/ice, which
+# hands the browser a fresh set of servers per call, so the credentials that
+# mint them never enter the client bundle and rotating them needs no rebuild.
+# With none of them set, calls run on STUN only.
+
+# 1. Any relay that issues a fixed username and password: ExpressTURN (free
+#    tier, no card, generous monthly allowance) or a self-hosted coturn. Paste
+#    what the provider's dashboard shows. Comma-separate multiple URLs.
+TURN_URL=turn:relay1.expressturn.com:3478,turn:relay1.expressturn.com:3478?transport=tcp
+TURN_USERNAME=<username>
+TURN_CREDENTIAL=<credential>
+
+# 2. Cloudflare Realtime TURN. The largest free allowance of the three, but the
+#    dashboard asks for a card before it will issue a key.
+CLOUDFLARE_TURN_KEY_ID=<key-id>
+CLOUDFLARE_TURN_API_TOKEN=<api-token>
+
+# 3. Metered, the successor to the withdrawn OpenRelay service. Free tier needs
+#    no card but is small enough to be a testing allowance rather than a
+#    running one. METERED_SUBDOMAIN is the app name from the dashboard;
+#    defaults to "global".
+METERED_API_KEY=<api-key>
+METERED_SUBDOMAIN=<app-name>
 ```
+
+On Netlify these go in Site configuration → Environment variables, and a
+redeploy is only needed the first time. To check what a deployment is actually
+serving, open `/api/ice`: `"relay": true` means calls have a way across
+networks, `"relay": false` means they do not. The browser console logs the same
+line (`[SyncFlix] ICE: provider=… relay=…`) when a call starts, and warns
+explicitly if a connection has been stuck without a relay candidate.
+
+`NEXT_PUBLIC_TURN_URL` / `_USERNAME` / `_CREDENTIAL` still work and are still
+read, for deployments that already set them. Prefer the unprefixed names: the
+`NEXT_PUBLIC_` ones are compiled into the JavaScript every visitor downloads.
 
 ## 📁 Project Structure
 
@@ -74,13 +110,44 @@ This project uses Tailwind CSS for styling with the following features:
 
 ## 📦 Available Scripts
 
-- `npm run dev` - Start development server on port 4028
+- `npm run dev` - Start development server on port 4028 (Turbopack)
+- `npm run dev:webpack` - Same, on webpack, for when a Turbopack difference needs ruling out
 - `npm run build` - Build the application for production
-- `npm run start` - Start the development server
-- `npm run serve` - Start the production server
+- `npm run start` - Serve the production build on port 4028 (run `build` first)
+- `npm run serve` - Serve the production build on the default port
+
+Judge performance on `build` + `start`, never on `dev`. The dev server ships
+unminified modules and compiles each route the first time it is requested, so a
+room that opens instantly in production can take many seconds to open in dev.
 - `npm run lint` - Run ESLint to check code quality
 - `npm run lint:fix` - Fix ESLint issues automatically
 - `npm run format` - Format code with Prettier
+
+## 🖥️ Testing watch mode (the docked sidebar) locally
+
+Watch mode puts the room in a panel docked into the streaming tab. That panel is
+an iframe of `/companion` loaded **by netflix.com / youtube.com**, and Chrome
+refuses any request from a public page to a local address - so it cannot be
+loaded from `http://localhost:4028`. The panel comes up empty and the extension
+shows a "The room panel couldn't load" card explaining why.
+
+Everything else (playback sync, the in-room call, chat) works fine on localhost.
+Only the docked panel needs a public https origin. Give it one with a tunnel:
+
+  ```bash
+  npm run dev                                  # terminal 1
+  cloudflared tunnel --url http://localhost:4028   # terminal 2, prints an https URL
+  ```
+
+or forward port 4028 from the VS Code Ports panel with visibility set to
+**Public**. Then open the room from the tunnel URL rather than localhost - the
+extension stores the origin of whichever tab created the room, and that is the
+origin the panel is loaded from.
+
+Tunnel hosts are pre-approved in both places that need them:
+`allowedDevOrigins` in `next.config.mjs` and the bridge content script's
+`matches` in `extension/manifest.json` (devtunnels.ms, trycloudflare.com,
+ngrok, loca.lt). A tunnel on any other host needs adding to both.
 
 ## 📱 Deployment
 

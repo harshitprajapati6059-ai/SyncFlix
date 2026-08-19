@@ -1,7 +1,18 @@
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
-import { MonitorPlay, ChevronDown, ChevronUp } from 'lucide-react';
+import {
+  MonitorPlay,
+  ChevronDown,
+  ChevronUp,
+  Play,
+  Users as UsersIcon,
+  Video,
+  MessageSquare,
+  ScrollText,
+} from 'lucide-react';
+import type { LucideIcon } from 'lucide-react';
+import SmoothTabs, { type SmoothTabItem } from '@/components/ui/SmoothTabs';
 import PlaybackPanel from './PlaybackPanel';
 import UsersPanel from './UserPanel';
 import EventLogPanel from './EventLogPanel';
@@ -17,6 +28,53 @@ import { useMediaQuery } from '@/hooks/useMediaQuery';
 
 type Tab = 'playback' | 'users' | 'chat' | 'events' | 'video';
 type RightTab = Exclude<Tab, 'playback'>;
+
+/**
+ * Tab order, and it is load-bearing rather than cosmetic: a panel is placed by
+ * where it sits here relative to the open one, which is what makes a switch
+ * slide the way you moved through the bar.
+ *
+ * The two bars differ by exactly one entry. Playback is the left column, which
+ * from md is simply always on screen beside the right one and needs no tab of
+ * its own; below md it is a destination like any other.
+ */
+const RIGHT_ORDER: RightTab[] = ['users', 'video', 'chat', 'events'];
+const MOBILE_ORDER: Tab[] = ['playback', ...RIGHT_ORDER];
+
+const TAB_LABEL: Record<Tab, string> = {
+  playback: 'Playback',
+  users: 'Users',
+  video: 'Video',
+  chat: 'Chat',
+  events: 'Events',
+};
+
+// Icons only exist for the phone bar. At the bottom of a screen a label alone
+// reads as a word to parse; the glyph is what makes a destination recognisable
+// at a glance, and it is what lets the label drop to a size that fits five
+// across ~360pt without the text truncating.
+const TAB_ICON: Record<Tab, LucideIcon> = {
+  playback: Play,
+  users: UsersIcon,
+  video: Video,
+  chat: MessageSquare,
+  events: ScrollText,
+};
+
+/** Defined with the rest of the palette; see the `--tab-*` tokens. */
+const TAB_COLOR: Record<Tab, string> = {
+  playback: 'var(--tab-playback)',
+  users: 'var(--tab-users)',
+  video: 'var(--tab-video)',
+  chat: 'var(--tab-chat)',
+  events: 'var(--tab-events)',
+};
+
+const panelId = (id: Tab) => `room-panel-${id}`;
+
+/** Where a pane sits relative to the open one, which is what the CSS animates. */
+const panePos = (index: number, activeIndex: number) =>
+  index === activeIndex ? 'active' : index < activeIndex ? 'before' : 'after';
 
 export default function RoomLayout() {
   const [tab, setTab] = useState<Tab>('playback');
@@ -43,11 +101,15 @@ export default function RoomLayout() {
     if (isPhoneWidth) setCallMaximized(false);
   }, [isPhoneWidth]);
 
-  // Esc is the expected way out of anything that has taken over the screen.
+  // Esc is the expected way out of anything that has taken over the screen -
+  // but the maximised call can also be in real full screen, where the browser
+  // is already spending this Esc on leaving it. Handling it here as well would
+  // undo two things with one press and drop the user all the way back to the
+  // room when they meant to leave full screen.
   useEffect(() => {
     if (!callMaximized) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setCallMaximized(false);
+      if (e.key === 'Escape' && !document.fullscreenElement) setCallMaximized(false);
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -66,59 +128,78 @@ export default function RoomLayout() {
   // falls back to 'users' while the mobile-only 'playback' tab is active.
   const rightTab: RightTab = tab === 'playback' ? 'users' : tab;
 
-  // Only one panel is mounted at a time, so any tab but Video takes the call
-  // off screen. Telling the picture-in-picture layer that is what lets the call
-  // follow you into a floating window instead of vanishing until you come back
-  // - the call itself never stops either way.
+  // Any tab but Video slides the call off screen. Telling the picture-in-picture
+  // layer that is what lets the call follow you into a floating window instead
+  // of vanishing until you come back - the call itself never stops either way.
+  // This is about what is on screen rather than what exists: the panel stays
+  // mounted once you have opened it, and off screen is still off screen.
   const { setCallSurfaceVisible } = usePiP();
   const callOnScreen = callMaximized || rightTab === 'video';
   useEffect(() => {
     setCallSurfaceVisible(callOnScreen);
   }, [callOnScreen, setCallSurfaceVisible]);
 
-  // The chat panel is mounted only while its tab is selected, on desktop too,
-  // since the right column shows one panel at a time. So this single test is
-  // what "the user can see the chat" means on every screen size.
-  const openChat = useCallback(() => setTab('chat'), []);
+  // A panel arriving from off screen needs the one it is replacing to still be
+  // there to slide out, so the right column can no longer mount a single panel
+  // at a time. Instead each is mounted the first time you open it and kept from
+  // then on: a tab nobody visits still costs nothing - which matters most for
+  // the call, the one panel that is expensive to build - and every switch after
+  // the first is a transform on something already laid out.
+  const [visited, setVisited] = useState<Set<RightTab>>(() => new Set<RightTab>(['users']));
+
+  const selectTab = useCallback((next: Tab) => {
+    setTab(next);
+    if (next !== 'playback') {
+      setVisited((seen) => (seen.has(next) ? seen : new Set(seen).add(next)));
+    }
+  }, []);
+
+  // Chat counts as seen when its tab is the open one. That test has not changed,
+  // but it is no longer the same statement as the panel being mounted, so it is
+  // worth being explicit: unread is measured against what is on screen.
+  const openChat = useCallback(() => selectTab('chat'), [selectTab]);
   const { unreadCount, unreadMentions } = useChatNotifications({
     chatOpen: tab === 'chat',
     onOpenChat: openChat,
   });
-
-  const mobileTabs: { id: Tab; label: string }[] = [
-    { id: 'playback', label: 'Playback' },
-    { id: 'users', label: 'Users' },
-    { id: 'video', label: 'Video' },
-    { id: 'chat', label: 'Chat' },
-    { id: 'events', label: 'Events' },
-  ];
-
-  const rightTabs: { id: RightTab; label: string }[] = [
-    { id: 'users', label: 'Users' },
-    { id: 'video', label: 'Video' },
-    { id: 'chat', label: 'Chat' },
-    { id: 'events', label: 'Events' },
-  ];
 
   /**
    * The marker on a tab that wants attention. Chat carries a count so you can
    * tell one stray message from a conversation you've missed; a mention turns it
    * amber, since a ping is a different kind of ask than ordinary chatter.
    */
-  const tabBadge = (id: Tab) => {
+  /**
+   * @param onIcon Position against the glyph rather than the row. The phone bar
+   *               stacks an icon over a label, so a badge placed by the row's
+   *               centre - correct for the desktop bar, which is text only -
+   *               lands on top of the word instead of the icon's shoulder.
+   * @param active The tab is the open one, so the badge is sitting on a filled
+   *               pill. Its usual colours are the ones the pill is now wearing,
+   *               which would leave it invisible; it inverts to keep its edge.
+   */
+  const tabBadge = (id: Tab, onIcon = false, active = false) => {
     if (id === 'video' && videoCallState.inCall) {
       return (
-        <span className="absolute top-1.5 right-1/2 translate-x-4 h-1.5 w-1.5 rounded-full bg-primary" />
+        <span
+          className={`absolute h-1.5 w-1.5 rounded-full ${active ? 'bg-background' : 'bg-primary'} ${
+            onIcon ? 'top-1 left-1/2 translate-x-2' : 'top-1.5 right-1/2 translate-x-4'
+          }`}
+        />
       );
     }
     if (id === 'chat' && unreadCount > 0) {
       return (
         <span
-          className={`absolute top-1 right-1/2 translate-x-5 min-w-[16px] h-4 px-1 rounded-full text-[9px] font-bold leading-4 text-center font-mono-data ${
-            unreadMentions > 0
-              ? 'bg-[var(--status-warning)] text-background'
-              : 'bg-primary text-primary-foreground'
+          className={`absolute min-w-[16px] h-4 px-1 rounded-full text-[10px] font-bold leading-4 text-center font-mono-data ${
+            onIcon ? 'top-0.5 left-1/2 translate-x-1' : 'top-1 right-1/2 translate-x-5'
+          } ${
+            active
+              ? 'bg-background'
+              : unreadMentions > 0
+                ? 'bg-[var(--status-warning)] text-background'
+                : 'bg-primary text-primary-foreground'
           }`}
+          style={active ? { color: TAB_COLOR.chat } : undefined}
         >
           {unreadCount > 9 ? '9+' : unreadCount}
         </span>
@@ -127,12 +208,25 @@ export default function RoomLayout() {
     return null;
   };
 
-  const tabButtonClass = (active: boolean) =>
-    `flex-1 py-2.5 text-xs font-semibold transition-all duration-150 border-b-2 ${
-      active
-        ? 'border-primary text-primary'
-        : 'border-transparent text-muted-foreground hover:text-foreground'
-    }`;
+  const mobileTabs: SmoothTabItem<Tab>[] = MOBILE_ORDER.map((id) => ({
+    id,
+    label: TAB_LABEL[id],
+    Icon: TAB_ICON[id],
+    color: TAB_COLOR[id],
+    badge: tabBadge(id, true, tab === id),
+  }));
+
+  const desktopTabs: SmoothTabItem<RightTab>[] = RIGHT_ORDER.map((id) => ({
+    id,
+    label: TAB_LABEL[id],
+    color: TAB_COLOR[id],
+    badge: tabBadge(id, false, rightTab === id),
+  }));
+
+  // Which of the two columns a phone is looking at. From md the question does
+  // not arise: both are on screen and the CSS ignores these entirely.
+  const columnIndex = tab === 'playback' ? 0 : 1;
+  const rightIndex = RIGHT_ORDER.indexOf(rightTab);
 
   // Maximised: the call replaces the room body outright rather than overlaying
   // it, so there is no second scroll container and the controls keep their
@@ -147,110 +241,144 @@ export default function RoomLayout() {
   }
 
   return (
+    // Below md the tab bar is pinned to the bottom of the column rather than
+    // the top, so the whole layout is a column with the bar as its last child.
+    // Reaching the top of a phone means shifting your grip; the destinations
+    // you switch between constantly belong under the thumb that is already
+    // there. From md up this is the original row and the bar is not rendered.
     <div className="flex-1 flex flex-col md:flex-row min-h-0 overflow-hidden">
-      {/* Mobile tab bar - playback included as a tab below md */}
-      <div className="flex md:hidden border-b border-border shrink-0">
-        {mobileTabs.map((t) => (
-          <button
-            key={`mtab-${t.id}`}
-            onClick={() => setTab(t.id)}
-            className={`${tabButtonClass(tab === t.id)} relative`}
-          >
-            {t.label}
-            {tabBadge(t.id)}
-          </button>
-        ))}
-      </div>
-
-      {/* Left column - playback + extension.
-          The cards above playback are fixed-height by nature (a 16:9 player
-          most of all), so they can outgrow the column on their own. The scroll
-          lives here, around all of them, rather than inside PlaybackPanel:
-          scrolling only the bottom card left everything the player pushed past
-          the fold unreachable. The extension status stays outside it, pinned. */}
-      <div
-        className={`${
-          tab === 'playback' ? 'flex' : 'hidden'
-        } md:flex flex-col flex-1 min-w-0 min-h-0 overflow-hidden md:border-r border-border`}
-      >
-        <div className="flex-1 min-h-0 overflow-y-auto scrollbar-thin">
-          {canWatchHere && (
-            <div className="px-4 sm:px-5 pt-4">
-              <button
-                type="button"
-                onClick={() => setWatchHereOpen((open) => !open)}
-                aria-expanded={watchHereOpen}
-                className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl border text-left transition-colors ${
-                  watchHereOpen
-                    ? 'border-primary/40 bg-primary/5'
-                    : 'border-border bg-card hover:border-primary/40'
-                }`}
-              >
-                <MonitorPlay size={16} className="text-primary shrink-0" />
-                <span className="flex-1 min-w-0">
-                  <span className="block text-sm font-semibold">Watch here</span>
-                  <span className="block text-[11px] leading-snug text-muted-foreground">
-                    {watchHereOpen
-                      ? 'Playing inside this room. Close it to watch elsewhere.'
-                      : hostIsPlaying
-                        ? 'A video is playing in this room. Open the player to join in.'
-                        : 'Play a YouTube link right here, no extension needed.'}
+      {/* Below md the two columns are themselves stops on the tab bar, so they
+          stack and slide the way the panels inside the right one do, and this
+          holds them. From md they belong side by side in the row above, so it
+          steps out of the layout entirely (`md:contents`) and hands its
+          children back - rather than becoming a wrapper the row has to be
+          taught about. */}
+      <div className="pane-track flex flex-1 min-h-0 overflow-hidden md:contents">
+        {/* Left column - playback + extension.
+            The cards above playback are fixed-height by nature (a 16:9 player
+            most of all), so they can outgrow the column on their own. The scroll
+            lives here, around all of them, rather than inside PlaybackPanel:
+            scrolling only the bottom card left everything the player pushed past
+            the fold unreachable. The extension status stays outside it, pinned. */}
+        <div
+          id={panelId('playback')}
+          aria-label={TAB_LABEL.playback}
+          data-pos={panePos(0, columnIndex)}
+          // Off screen on a phone, this column is still laid out and still
+          // playing - which is the point, since leaving it is not the same as
+          // closing it. It does have to stop taking focus and stop being read
+          // out while it is away.
+          inert={isPhoneWidth && tab !== 'playback'}
+          className="pane-mobile flex flex-col flex-1 min-w-0 min-h-0 overflow-hidden md:border-r border-border"
+        >
+          <div className="flex-1 min-h-0 overflow-y-auto scrollbar-thin">
+            {canWatchHere && (
+              <div className="px-4 sm:px-5 pt-4">
+                <button
+                  type="button"
+                  onClick={() => setWatchHereOpen((open) => !open)}
+                  aria-expanded={watchHereOpen}
+                  className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl border text-left transition-colors ${
+                    watchHereOpen
+                      ? 'border-primary/40 bg-primary/5'
+                      : 'border-border bg-card hover:border-primary/40'
+                  }`}
+                >
+                  <MonitorPlay size={16} className="text-primary shrink-0" />
+                  <span className="flex-1 min-w-0">
+                    <span className="block text-sm font-semibold">Watch here</span>
+                    <span className="block text-[11px] leading-snug text-muted-foreground">
+                      {watchHereOpen
+                        ? 'Playing inside this room. Close it to watch elsewhere.'
+                        : hostIsPlaying
+                          ? 'A video is playing in this room. Open the player to join in.'
+                          : 'Play a YouTube link right here, no extension needed.'}
+                    </span>
                   </span>
-                </span>
-                {!watchHereOpen && hostIsPlaying && (
-                  <span className="h-2 w-2 rounded-full bg-primary shrink-0 animate-pulse" />
-                )}
-                {watchHereOpen ? (
-                  <ChevronUp size={16} className="text-muted-foreground shrink-0" />
-                ) : (
-                  <ChevronDown size={16} className="text-muted-foreground shrink-0" />
-                )}
-              </button>
-            </div>
-          )}
+                  {!watchHereOpen && hostIsPlaying && (
+                    <span className="h-2 w-2 rounded-full bg-primary shrink-0 animate-pulse" />
+                  )}
+                  {watchHereOpen ? (
+                    <ChevronUp size={16} className="text-muted-foreground shrink-0" />
+                  ) : (
+                    <ChevronDown size={16} className="text-muted-foreground shrink-0" />
+                  )}
+                </button>
+              </div>
+            )}
 
-          <WatchModePanel />
-          {showInPagePlayer && <InPagePlayer />}
-          <PlaybackPanel />
+            <WatchModePanel />
+            {showInPagePlayer && <InPagePlayer />}
+            <PlaybackPanel />
+          </div>
+
+          <ExtensionPanel />
         </div>
 
-        <ExtensionPanel />
+        {/* Right column: tabbed panel.
+            Width is a share of the window rather than a fixed 320px, so a
+            half-screen browser gives chat a proportional slice instead of the
+            same absolute column it would get on a full-width monitor. The clamps
+            keep it readable at the narrow end and stop it eating the video at the
+            wide end. */}
+        <div
+          data-pos={panePos(1, columnIndex)}
+          inert={isPhoneWidth && tab === 'playback'}
+          className="pane-mobile flex w-full md:w-[34%] md:min-w-[19rem] md:max-w-[26rem] flex-col flex-1 md:flex-none min-w-0 min-h-0 overflow-hidden"
+        >
+          {/* Desktop tab bar. Sits at the top of the column, where it has always
+              been - the bar moves to the bottom only on a phone, where the reach
+              argument applies and the room's other bar already lives. */}
+          <SmoothTabs
+            items={desktopTabs}
+            value={rightTab}
+            onChange={selectTab}
+            idPrefix="room-tab-desktop"
+            panelId={panelId}
+            label="Room sections"
+            className="hidden md:block m-2.5"
+          />
+
+          {/* Tab content */}
+          <div className="pane-track flex-1 min-h-0 overflow-hidden">
+            {RIGHT_ORDER.map((id, index) => (
+              <div
+                key={`panel-${id}`}
+                id={panelId(id)}
+                role="tabpanel"
+                aria-label={TAB_LABEL[id]}
+                data-pos={panePos(index, rightIndex)}
+                inert={id !== rightTab}
+                className="pane overflow-hidden"
+              >
+                {visited.has(id) && (
+                  <>
+                    {id === 'users' && <UsersPanel />}
+                    {id === 'video' && (
+                      <VideoCallPanel onToggleMaximize={() => setCallMaximized(true)} />
+                    )}
+                    {id === 'chat' && <ChatPanel />}
+                    {id === 'events' && <EventLogPanel />}
+                  </>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
       </div>
 
-      {/* Right column: tabbed panel.
-          Width is a share of the window rather than a fixed 320px, so a
-          half-screen browser gives chat a proportional slice instead of the
-          same absolute column it would get on a full-width monitor. The clamps
-          keep it readable at the narrow end and stop it eating the video at the
-          wide end. */}
-      <div
-        className={`${
-          tab === 'playback' ? 'hidden' : 'flex'
-        } md:flex w-full md:w-[34%] md:min-w-[19rem] md:max-w-[26rem] flex-col flex-1 md:flex-none min-w-0 min-h-0 overflow-hidden`}
-      >
-        {/* Desktop tab bar */}
-        <div className="hidden md:flex border-b border-border shrink-0">
-          {rightTabs.map((t) => (
-            <button
-              key={`tab-${t.id}`}
-              onClick={() => setTab(t.id)}
-              className={`${tabButtonClass(rightTab === t.id)} relative`}
-            >
-              {t.label}
-              {tabBadge(t.id)}
-            </button>
-          ))}
-        </div>
-
-        {/* Tab content */}
-        <div className="flex-1 min-h-0 overflow-hidden">
-          {rightTab === 'users' && <UsersPanel />}
-          {rightTab === 'video' && (
-            <VideoCallPanel onToggleMaximize={() => setCallMaximized(true)} />
-          )}
-          {rightTab === 'chat' && <ChatPanel />}
-          {rightTab === 'events' && <EventLogPanel />}
-        </div>
+      {/* Phone tab bar. pad-b-safe sits under the row's own padding so the bar
+          keeps its height and merely clears the home indicator underneath. */}
+      <div className="md:hidden shrink-0 px-2 pb-2 pad-b-safe pad-x-safe">
+        <SmoothTabs
+          items={mobileTabs}
+          value={tab}
+          onChange={selectTab}
+          layout="stacked"
+          idPrefix="room-tab-mobile"
+          panelId={panelId}
+          label="Room sections"
+        />
       </div>
     </div>
   );

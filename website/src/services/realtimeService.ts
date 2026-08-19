@@ -37,6 +37,20 @@ export interface RealtimeChannel {
   broadcast: (event: SyncEventType, payload: Record<string, unknown>) => void;
   /** Update our own presence metadata (merged into the tracked state). */
   updatePresence: (state: Partial<PresenceUser>) => void;
+  /**
+   * Hand this seat to another document and stop writing to it, permanently.
+   *
+   * The docked sidebar runs under the *same* userId as the room tab that opened
+   * it - deliberately, so one person occupies one seat - which makes the
+   * presence key something two documents briefly share. Whichever of them
+   * writes last wins on every other client, so the one standing down must stop
+   * writing the moment it knows it has been replaced. Without this, the room
+   * tab's teardown published `inCall: false` over a sidebar that was by then
+   * on the call, and the untrack that followed removed the key outright:
+   * everyone else saw the person leave the call at the exact moment they
+   * joined it, and nothing ever put them back.
+   */
+  releasePresence: () => void;
   /** Leave the room and tear down the channel. */
   disconnect: () => void;
 }
@@ -77,6 +91,12 @@ interface PresenceState {
   // reads back out, with nothing to catch it - see CALL_FLAG_KEYS.
   [key: string]: unknown;
 }
+
+/**
+ * How long a seat that vanished from the roster is left alone before we
+ * re-publish it, so a burst of presence syncs can't become a burst of track()s.
+ */
+const RECLAIM_COOLDOWN_MS = 2000;
 
 /** The volatile call flags a participant publishes about themselves. */
 type CallFlags = Pick<PresenceUser, 'inCall' | 'cameraOn' | 'micOn' | 'screenSharing'>;
@@ -181,12 +201,15 @@ export function createRealtimeChannel(roomCode: string, user: ChannelUser): Real
   let connected = false;
 
   let rev = 0;
+  /** Set once this seat has been handed to another document - see releasePresence. */
+  let presenceReleased = false;
   /**
    * Publish our presence, stamped so receivers can tell it from every stale meta
    * still sitting on our key - including ones written before the last reload.
    * See currentMeta() for why the wall-clock stamp is what does the work.
    */
   const trackSelf = () => {
+    if (presenceReleased) return;
     selfPresence.rev = ++rev;
     selfPresence.at = Date.now();
     void channel.track(selfPresence);
@@ -266,9 +289,42 @@ export function createRealtimeChannel(roomCode: string, user: ChannelUser): Real
     roster.delete(key);
   });
 
+  /** True once the room has listed us at least once, so a later absence is a loss. */
+  let seatSeen = false;
+  let lastReclaimAt = 0;
+
+  /**
+   * Re-publish ourselves if the room has stopped listing us.
+   *
+   * A presence key can be dropped by events that have nothing to do with us
+   * leaving. The one that bites is the sidebar handover: two documents share
+   * one key across it, and the departing one's untrack removes the key on every
+   * other client whenever the newest meta they hold happens to be the departing
+   * one's. Since presence is only ever published on a *change*, the surviving
+   * document had nothing left to say and the seat stayed empty for good - the
+   * person was in the call, and to everybody else was not there at all.
+   *
+   * Re-asserting on absence closes that for any cause, not just this one.
+   */
+  const reclaimSeat = () => {
+    if (presenceReleased || rev === 0) return;
+    if (roster.has(user.userId)) {
+      seatSeen = true;
+      return;
+    }
+    if (!seatSeen) return; // never listed yet - our first track is still in flight
+    const now = Date.now();
+    if (now - lastReclaimAt < RECLAIM_COOLDOWN_MS) return;
+    lastReclaimAt = now;
+    trackSelf();
+  };
+
   // Phoenix fires sync once it has applied a full state or a diff, so a single
   // emit here covers however many joins and leaves that diff carried.
-  channel.on('presence', { event: 'sync' }, emitPresence);
+  channel.on('presence', { event: 'sync' }, () => {
+    reclaimSeat();
+    emitPresence();
+  });
 
   // ─── Broadcast → sync events ──────────────────────────────────────────────
   // Supabase requires one listener per event name; we bind lazily the first
@@ -326,6 +382,8 @@ export function createRealtimeChannel(roomCode: string, user: ChannelUser): Real
     },
 
     updatePresence(state) {
+      // Nothing more is ours to say once the seat belongs to another document.
+      if (presenceReleased) return;
       // Every track() appends a meta to our presence key that is never evicted,
       // so re-publishing state that hasn't changed grows the payload every
       // client receives for no benefit. Only publish real transitions.
@@ -335,7 +393,15 @@ export function createRealtimeChannel(roomCode: string, user: ChannelUser): Real
       trackSelf();
     },
 
+    releasePresence() {
+      presenceReleased = true;
+    },
+
     disconnect() {
+      // Nothing may re-publish this key once we are on our way out - the
+      // self-reclaim below fires off presence syncs, which keep arriving until
+      // the channel is actually gone.
+      presenceReleased = true;
       eventHandlers.clear();
       boundEvents.clear();
       presenceHandler = null;

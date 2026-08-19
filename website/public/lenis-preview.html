@@ -1,0 +1,666 @@
+<!doctype html>
+<!--
+  Lenis preview — a faithful static replica of the SyncFlix landing page with
+  Lenis (https://lenis.darkroom.engineering) wired up so you can feel smooth
+  scrolling in the browser before we touch any source code.
+
+  How to view:
+    Open this file directly in a browser, or hit
+    http://localhost:4028/lenis-preview.html while the dev server is running.
+
+  What is faithful to your real landing page:
+    - Colors, radii, font stack, and spacing pulled from src/styles/tailwind.css
+    - Nav (fixed), hero (h1, lede, CTAs, sync demo card), features stack,
+      3-step "how it works", globe section, extension CTA, final CTA, footer
+    - Same anchor IDs (#features, #how-it-works, #extension)
+    - Anchor clicks call lenis.scrollTo with the same 88px top offset GSAP got
+    - Lenis-on-scroll reveal hooked via IntersectionObserver (your site uses
+      ScrollTrigger, which would be the real difference)
+
+  What is intentionally simplified (not in scope for a preview):
+    - LiquidEther fluid background → three CSS radial gradients in the same
+      colors, matching the static fallback used until the simulation loads
+    - Globe → static gradient disc with city dots, matching the placeholder
+    - ScrollStack → simple stacked cards, no pin/blur choreography
+    - SpecularButton → a normal pill button with the same mint primary
+
+  Reduced motion is respected: prefers-reduced-motion kills the Lenis
+  lerp so the page falls back to native scroll.
+-->
+<html lang="en" class="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>SyncFlix — Lenis Preview</title>
+
+    <!-- Geist, the same font Next.js loads in app/layout.tsx -->
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=Geist+Mono:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+
+    <!-- Lenis CSS (the class it toggles on <html>) -->
+    <link
+      rel="stylesheet"
+      href="https://cdn.jsdelivr.net/npm/lenis@1.1.20/dist/lenis.min.css"
+    />
+
+    <style>
+      :root {
+        --background: #0a0a0f;
+        --foreground: #e8e8f0;
+        --primary: #6ee7b7;
+        --primary-foreground: #0a0a0f;
+        --secondary: #1a1a2e;
+        --muted: #1e1e2e;
+        --muted-foreground: #6b6b80;
+        --card: #111118;
+        --border: #2a2a3a;
+        --accent: #38bdf8;
+        --status-synced: #6ee7b7;
+        --status-warning: #fbbf24;
+        --status-host: #a78bfa;
+        --status-viewer: #38bdf8;
+        --radius: 0.75rem;
+      }
+
+      html,
+      body {
+        background: var(--background);
+        color: var(--foreground);
+        font-family: 'Geist', ui-sans-serif, system-ui, sans-serif;
+        -webkit-font-smoothing: antialiased;
+        margin: 0;
+        padding: 0;
+        scroll-behavior: auto; /* Lenis owns the scroll */
+      }
+      h1, h2, h3, h4, h5, h6, p { margin: 0; }
+      * { box-sizing: border-box; border-color: var(--border); }
+
+      /* ── Background effect placeholder: same three radial gradients
+            LiquidEther would render with. pointer-events-none so the
+            page stays clickable, fixed so it scrolls with you. ── */
+      #bg-effect {
+        position: fixed;
+        inset: 0;
+        z-index: 0;
+        pointer-events: none;
+        opacity: 0.6;
+        background:
+          radial-gradient(60% 55% at 18% 22%, rgba(110, 231, 183, 0.20), transparent 70%),
+          radial-gradient(55% 50% at 82% 30%, rgba(56, 189, 248, 0.17), transparent 70%),
+          radial-gradient(65% 60% at 50% 88%, rgba(167, 139, 250, 0.15), transparent 70%);
+      }
+      /* Subtle ambient drift so the static fallback doesn't feel like a
+         flat still. Cheap, doesn't fight the scroll, gets killed by
+         reduced-motion below. */
+      @keyframes bg-drift {
+        0% { transform: translate3d(0, 0, 0); }
+        50% { transform: translate3d(-1.5%, 1%, 0); }
+        100% { transform: translate3d(0, 0, 0); }
+      }
+      #bg-effect { animation: bg-drift 24s ease-in-out infinite; }
+
+      /* ── Site chrome ───────────────────────────────────────────────── */
+      header.site-nav {
+        position: fixed;
+        inset-inline: 0;
+        top: 0;
+        z-index: 50;
+        border-bottom: 1px solid rgba(42, 42, 58, 0.6);
+        background: rgba(10, 10, 15, 0.7);
+        backdrop-filter: blur(8px);
+      }
+      header.site-nav nav {
+        max-width: 72rem;
+        margin: 0 auto;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 14px 24px;
+      }
+      .brand { display: flex; align-items: center; gap: 10px; }
+      .brand-logo {
+        width: 26px; height: 26px; border-radius: 7px;
+        background: linear-gradient(135deg, var(--primary), var(--accent));
+        display: grid; place-items: center;
+        color: #0a0a0f; font-weight: 700; font-size: 14px;
+      }
+      .brand-name { font-size: 16px; font-weight: 600; letter-spacing: -0.01em; }
+      .nav-links { display: flex; gap: 24px; font-size: 14px; color: var(--muted-foreground); }
+      .nav-links a { color: inherit; text-decoration: none; transition: color 0.15s; }
+      .nav-links a:hover { color: var(--foreground); }
+
+      /* ── Buttons (mint primary + glass secondary, no shader) ──────── */
+      .btn {
+        display: inline-flex; align-items: center; gap: 8px;
+        border-radius: 12px; font-weight: 600; text-decoration: none;
+        padding: 10px 18px; font-size: 14px;
+        transition: transform 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
+      }
+      .btn-primary {
+        background: var(--primary); color: #0a0a0f;
+        box-shadow: 0 4px 14px rgba(110, 231, 183, 0.25);
+      }
+      .btn-primary:hover { transform: translateY(-1px); box-shadow: 0 6px 20px rgba(110, 231, 183, 0.35); }
+      .btn-secondary {
+        background: rgba(255, 255, 255, 0.06); color: var(--foreground);
+        border: 1px solid var(--border);
+      }
+      .btn-secondary:hover { background: rgba(255, 255, 255, 0.1); }
+      .btn-sm { padding: 7px 14px; font-size: 13px; }
+      .btn-lg { padding: 14px 26px; font-size: 15px; }
+
+      /* ── Sections ─────────────────────────────────────────────────── */
+      section {
+        position: relative;
+        z-index: 1;
+        padding: 80px 24px;
+      }
+      section + section { border-top: 1px solid rgba(42, 42, 58, 0.6); }
+      .container { max-width: 72rem; margin: 0 auto; }
+
+      /* ── Hero ─────────────────────────────────────────────────────── */
+      .hero { padding-top: 128px; padding-bottom: 112px; text-align: center; }
+      .hero .lede { display: flex; flex-direction: column; align-items: center; }
+      .hero h1 {
+        font-size: clamp(2.25rem, 6vw, 3.75rem);
+        font-weight: 700; line-height: 1.1; letter-spacing: -0.02em;
+        max-width: 48rem; text-wrap: balance;
+      }
+      .hero h1 .accent { color: var(--primary); }
+      .hero p {
+        margin-top: 24px; max-width: 36rem;
+        font-size: 17px; color: var(--muted-foreground);
+        line-height: 1.6; text-wrap: balance;
+      }
+      .hero .ctas {
+        margin-top: 40px; display: flex; gap: 12px;
+        justify-content: center; flex-wrap: wrap;
+      }
+      .demo-card {
+        margin-top: 64px; max-width: 36rem; width: 100%;
+        background: var(--card);
+        border: 1px solid var(--border); border-radius: 16px;
+        padding: 24px; text-align: left;
+        margin-inline: auto;
+      }
+      .demo-card .row { display: flex; align-items: center; justify-content: space-between; margin-bottom: 20px; }
+      .demo-card .room-label { font-size: 12px; color: var(--muted-foreground); text-transform: uppercase; letter-spacing: 0.06em; }
+      .demo-card .room-code { font-family: 'Geist Mono', ui-monospace, monospace; color: var(--foreground); }
+
+      .badge {
+        font-size: 11px; padding: 4px 10px; border-radius: 999px;
+        border: 1px solid; font-weight: 500;
+      }
+      .badge-warning { color: var(--status-warning); background: rgba(251, 191, 36, 0.1); border-color: rgba(251, 191, 36, 0.2); }
+      .badge-synced { color: var(--status-synced); background: rgba(110, 231, 183, 0.1); border-color: rgba(110, 231, 183, 0.2); }
+      .badge-host { color: var(--status-host); background: rgba(167, 139, 250, 0.1); border-color: rgba(167, 139, 250, 0.2); }
+      .badge-viewer { color: var(--status-viewer); background: rgba(56, 189, 248, 0.1); border-color: rgba(56, 189, 248, 0.2); }
+
+      .bar { margin-bottom: 16px; }
+      .bar:last-child { margin-bottom: 0; }
+      .bar-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }
+      .bar-label { font-size: 12px; font-weight: 500; }
+      .bar-track {
+        height: 6px; background: var(--muted); border-radius: 999px; overflow: hidden;
+      }
+      .bar-fill {
+        height: 100%; width: 100%; transform-origin: left center;
+        border-radius: 999px;
+      }
+      .bar-host .bar-fill { background: var(--primary); }
+      .bar-viewer .bar-fill { background: var(--accent); }
+
+      /* ── Features stack (simplified ScrollStack) ──────────────────── */
+      .features-title, .how-title { max-width: 36rem; margin-bottom: 56px; }
+      .features-title h2, .how-title h2 {
+        font-size: clamp(1.75rem, 4vw, 2.5rem);
+        font-weight: 700; line-height: 1.15; letter-spacing: -0.02em;
+        text-wrap: balance;
+      }
+      .features-title .muted { color: var(--muted-foreground); }
+      .stack { max-width: 56rem; margin: 0 auto; display: flex; flex-direction: column; gap: 20px; }
+      .stack-item {
+        background: var(--card); border: 1px solid var(--border);
+        border-radius: 20px; padding: 36px;
+        min-height: 280px;
+        display: flex; flex-direction: column; justify-content: space-between;
+      }
+      .stack-tint-mint { background: linear-gradient(180deg, rgba(110, 231, 183, 0.06), var(--card) 60%); }
+      .stack-tint-sky { background: linear-gradient(180deg, rgba(56, 189, 248, 0.06), var(--card) 60%); }
+      .stack-tint-violet { background: linear-gradient(180deg, rgba(167, 139, 250, 0.06), var(--card) 60%); }
+      .stack-head { display: flex; justify-content: space-between; align-items: flex-start; }
+      .stack-icon {
+        width: 48px; height: 48px; border-radius: 16px;
+        display: grid; place-items: center;
+        background: rgba(110, 231, 183, 0.12); color: var(--primary);
+        font-size: 22px;
+      }
+      .stack-tint-sky .stack-icon { background: rgba(56, 189, 248, 0.12); color: var(--accent); }
+      .stack-tint-violet .stack-icon { background: rgba(167, 139, 250, 0.12); color: var(--status-host); }
+      .stack-count {
+        font-family: 'Geist Mono', ui-monospace, monospace;
+        font-size: 14px; font-weight: 600; color: var(--primary);
+      }
+      .stack-tint-sky .stack-count { color: var(--accent); }
+      .stack-tint-violet .stack-count { color: var(--status-host); }
+      .stack h3 {
+        font-size: clamp(1.25rem, 2.5vw, 1.75rem); font-weight: 700;
+        letter-spacing: -0.01em; margin-bottom: 12px;
+      }
+      .stack p { color: var(--muted-foreground); font-size: 15px; line-height: 1.6; max-width: 28rem; }
+
+      /* ── How it works ─────────────────────────────────────────────── */
+      .steps { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+      @media (max-width: 640px) { .steps { grid-template-columns: 1fr; } }
+      .step {
+        background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+        padding: 24px;
+      }
+      .step-no {
+        font-family: 'Geist Mono', ui-monospace, monospace;
+        font-size: 12px; font-weight: 600; color: var(--primary);
+      }
+      .step h3 { font-size: 16px; font-weight: 600; margin: 12px 0 6px; }
+      .step p { font-size: 14px; color: var(--muted-foreground); line-height: 1.6; }
+
+      /* ── Globe section (static disc stand-in) ─────────────────────── */
+      .globe-grid {
+        display: grid; grid-template-columns: 1fr 1fr; gap: 48px;
+        align-items: center;
+      }
+      @media (max-width: 1024px) { .globe-grid { grid-template-columns: 1fr; } }
+      .globe-grid h2 {
+        font-size: clamp(1.75rem, 4vw, 2.5rem); font-weight: 700;
+        line-height: 1.15; letter-spacing: -0.02em; text-wrap: balance;
+        margin-bottom: 16px;
+      }
+      .globe-grid h2 .accent { color: var(--primary); }
+      .globe-grid p {
+        color: var(--muted-foreground); font-size: 16px; line-height: 1.6; max-width: 28rem;
+      }
+      .globe-disc {
+        height: 440px;
+        display: grid; place-items: center;
+        cursor: grab;
+      }
+      .globe-disc:active { cursor: grabbing; }
+      .disc {
+        position: relative; width: 320px; height: 320px; border-radius: 50%;
+        background:
+          radial-gradient(circle at 34% 28%, rgba(110, 231, 183, 0.20), transparent 58%),
+          radial-gradient(circle at 70% 66%, rgba(56, 189, 248, 0.18), transparent 58%),
+          var(--card);
+        border: 1px solid var(--border);
+        animation: globe-spin 60s linear infinite;
+      }
+      @keyframes globe-spin { to { transform: rotate(360deg); } }
+      .disc::before {
+        content: ''; position: absolute; inset: 0; border-radius: 50%;
+        background:
+          repeating-linear-gradient(0deg, transparent 0 39px, rgba(42,42,58,0.4) 39px 40px),
+          repeating-linear-gradient(90deg, transparent 0 39px, rgba(42,42,58,0.3) 39px 40px);
+        opacity: 0.4;
+      }
+      .disc-dot {
+        position: absolute; width: 8px; height: 8px; border-radius: 50%;
+        background: var(--primary); transform: translate(-50%, -50%);
+        box-shadow: 0 0 10px 2px rgba(110, 231, 183, 0.5);
+      }
+
+      /* ── Extension CTA ────────────────────────────────────────────── */
+      .extension-card {
+        max-width: 48rem; margin: 0 auto; text-align: center;
+        background: var(--card); border: 1px solid var(--border);
+        border-radius: 16px; padding: 48px 24px;
+      }
+      @media (min-width: 640px) { .extension-card { padding: 56px 48px; } }
+      .extension-card .icon-circle {
+        width: 48px; height: 48px; border-radius: 16px;
+        background: rgba(110, 231, 183, 0.1); color: var(--primary);
+        display: grid; place-items: center; margin: 0 auto 24px;
+        font-size: 22px;
+      }
+      .extension-card h2 {
+        font-size: clamp(1.5rem, 3.5vw, 2rem); font-weight: 700;
+        letter-spacing: -0.01em; margin-bottom: 12px;
+      }
+      .extension-card p {
+        color: var(--muted-foreground); font-size: 16px;
+        line-height: 1.6; max-width: 32rem; margin: 0 auto 32px;
+      }
+      .extension-card code {
+        font-family: 'Geist Mono', ui-monospace, monospace;
+        background: var(--secondary); padding: 2px 6px; border-radius: 4px;
+        font-size: 13px;
+      }
+
+      /* ── Final CTA ────────────────────────────────────────────────── */
+      .final-cta { text-align: center; }
+      .final-cta h2 {
+        font-size: clamp(1.75rem, 4vw, 2.5rem); font-weight: 700;
+        letter-spacing: -0.02em; margin-bottom: 24px;
+      }
+
+      /* ── Footer ───────────────────────────────────────────────────── */
+      footer.site-footer {
+        position: relative; z-index: 1;
+        border-top: 1px solid rgba(42, 42, 58, 0.6);
+        padding: 32px 24px;
+      }
+      footer .row {
+        max-width: 72rem; margin: 0 auto;
+        display: flex; justify-content: space-between; align-items: center;
+        flex-wrap: wrap; gap: 16px;
+      }
+      footer .left { display: flex; align-items: center; gap: 10px; color: var(--muted-foreground); font-size: 13px; }
+      footer .right { font-size: 12px; color: var(--muted-foreground); }
+
+      /* ── Reveal-on-scroll ─────────────────────────────────────────── */
+      .reveal {
+        opacity: 0; transform: translateY(24px);
+        transition: opacity 0.7s ease, transform 0.7s ease;
+      }
+      .reveal.in { opacity: 1; transform: none; }
+
+      /* ── A tiny on-screen badge so it's obvious the preview is live ── */
+      .preview-tag {
+        position: fixed; bottom: 16px; left: 16px; z-index: 100;
+        background: rgba(110, 231, 183, 0.15); color: var(--primary);
+        border: 1px solid rgba(110, 231, 183, 0.3);
+        padding: 6px 12px; border-radius: 999px;
+        font-size: 11px; font-weight: 600; letter-spacing: 0.04em;
+        text-transform: uppercase;
+      }
+
+      /* ── Reduced motion: kill the lerp, kill animations ────────────── */
+      @media (prefers-reduced-motion: reduce) {
+        html.lenis, html.lenis-smooth { scroll-behavior: auto; }
+        #bg-effect, .globe-disc, .demo-fill-bar { animation: none !important; }
+        .reveal { opacity: 1; transform: none; transition: none; }
+      }
+    </style>
+  </head>
+
+  <body>
+    <!-- Static fallback for the LiquidEther background. Same gradient colors,
+         same opacity, so the swap reads as motion rather than layout change. -->
+    <div id="bg-effect" aria-hidden="true"></div>
+
+    <!-- Nav: fixed, outside the Lenis content (Lenis handles its own
+         scroll container, fixed children work fine). -->
+    <header class="site-nav">
+      <nav>
+        <div class="brand">
+          <span class="brand-logo">S</span>
+          <span class="brand-name">SyncFlix</span>
+        </div>
+        <div class="nav-links">
+          <a href="#features">Features</a>
+          <a href="#how-it-works">How it works</a>
+          <a href="#extension">Extension</a>
+        </div>
+        <a href="#" class="btn btn-primary btn-sm">Open App →</a>
+      </nav>
+    </header>
+
+    <!-- Lenis wraps the document body. The data-lenis-prevent attribute
+         (not used here) lets you opt any subtree out. -->
+    <div id="lenis-root">
+      <main>
+        <!-- Hero -->
+        <section class="hero">
+          <div class="container">
+            <div class="lede">
+              <h1>
+                Watch together.<br />
+                <span class="accent">Perfectly in sync.</span>
+              </h1>
+              <p>
+                SyncFlix keeps video playback locked together for everyone in the room.
+                Every play, pause and seek is mirrored in real time. No streaming, just sync.
+              </p>
+              <div class="ctas">
+                <a href="#" class="btn btn-primary btn-lg">＋ Create a room</a>
+                <a href="#" class="btn btn-secondary btn-lg"># Join with a code</a>
+              </div>
+
+              <!-- Sync demo card (static, just for layout parity) -->
+              <div class="demo-card reveal">
+                <div class="row">
+                  <span class="room-label">
+                    Room · <span class="room-code">4F2K9A</span>
+                  </span>
+                  <span class="badge badge-warning">Drifting</span>
+                </div>
+                <div class="bar bar-host">
+                  <div class="bar-head">
+                    <span class="bar-label">Alex</span>
+                    <span class="badge badge-host">Host</span>
+                  </div>
+                  <div class="bar-track">
+                    <div class="bar-fill" style="background: var(--primary); width: 60%;"></div>
+                  </div>
+                </div>
+                <div class="bar bar-viewer">
+                  <div class="bar-head">
+                    <span class="bar-label">Sam</span>
+                    <span class="badge badge-viewer">Viewer</span>
+                  </div>
+                  <div class="bar-track">
+                    <div class="bar-fill" style="background: var(--accent); width: 38%;"></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Features (simplified ScrollStack) -->
+        <section id="features">
+          <div class="container">
+            <div class="features-title reveal">
+              <h2>
+                Everything a watch party needs.
+                <span class="muted">Nothing it doesn't.</span>
+              </h2>
+            </div>
+
+            <div class="stack">
+              <article class="stack-item stack-tint-mint reveal">
+                <div class="stack-head">
+                  <div class="stack-icon">⚡</div>
+                  <span class="stack-count">01 / 06</span>
+                </div>
+                <div>
+                  <h3>Real-time sync</h3>
+                  <p>Play, pause and seek are mirrored to everyone in the room the moment they happen.</p>
+                </div>
+              </article>
+              <article class="stack-item stack-tint-sky reveal">
+                <div class="stack-head">
+                  <div class="stack-icon">▶</div>
+                  <span class="stack-count">02 / 06</span>
+                </div>
+                <div>
+                  <h3>Works on real players</h3>
+                  <p>The extension drives the actual video player on the page. YouTube, Netflix and Prime Video today.</p>
+                </div>
+              </article>
+              <article class="stack-item stack-tint-violet reveal">
+                <div class="stack-head">
+                  <div class="stack-icon">✦</div>
+                  <span class="stack-count">03 / 06</span>
+                </div>
+                <div>
+                  <h3>No accounts</h3>
+                  <p>Pick a name, get a room code, start watching. No sign-up, no email, nothing to remember.</p>
+                </div>
+              </article>
+            </div>
+          </div>
+        </section>
+
+        <!-- How it works -->
+        <section id="how-it-works">
+          <div class="container">
+            <div class="how-title reveal">
+              <h2>In sync in under a minute.</h2>
+            </div>
+            <div class="steps">
+              <div class="step reveal">
+                <span class="step-no">01</span>
+                <h3>Create a room</h3>
+                <p>Pick a display name and get a shareable room code in one click.</p>
+              </div>
+              <div class="step reveal">
+                <span class="step-no">02</span>
+                <h3>Share the code</h3>
+                <p>Friends join from any browser with the code. No account needed.</p>
+              </div>
+              <div class="step reveal">
+                <span class="step-no">03</span>
+                <h3>Press play</h3>
+                <p>With the extension installed, playback stays in perfect sync for everyone.</p>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Globe -->
+        <section>
+          <div class="container">
+            <div class="globe-grid">
+              <div class="reveal">
+                <h2>
+                  Sync YouTube, Netflix &amp; Prime Video from
+                  <span class="accent">anywhere in the world.</span>
+                </h2>
+                <p>
+                  Different cities, different time zones, same frame. Rooms run on realtime
+                  channels, so a pause in Mumbai lands in New York at the same moment.
+                </p>
+              </div>
+              <div class="globe-disc">
+                <div class="disc">
+                  <span class="disc-dot" style="top: 30%; left: 26%;"></span>
+                  <span class="disc-dot" style="top: 24%; left: 48%;"></span>
+                  <span class="disc-dot" style="top: 52%; left: 66%;"></span>
+                  <span class="disc-dot" style="top: 40%; left: 80%;"></span>
+                  <span class="disc-dot" style="top: 74%; left: 72%;"></span>
+                  <span class="disc-dot" style="top: 68%; left: 32%;"></span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Extension CTA -->
+        <section id="extension">
+          <div class="container">
+            <div class="extension-card reveal">
+              <div class="icon-circle">⊞</div>
+              <h2>The SyncFlix extension does the heavy lifting.</h2>
+              <p>
+                It bridges your room to the video player on the page, so playback follows the host
+                automatically. Install it once, and every room just works.
+              </p>
+              <a href="#" class="btn btn-primary btn-lg">⬇ Download extension</a>
+              <p style="margin-top: 16px; font-size: 12px;">
+                Load it unpacked via <code>chrome://extensions</code>. Instructions in the room page.
+              </p>
+            </div>
+          </div>
+        </section>
+
+        <!-- Final CTA -->
+        <section class="final-cta">
+          <div class="container reveal">
+            <h2>Ready to press play together?</h2>
+            <a href="#" class="btn btn-primary btn-lg">Get started →</a>
+          </div>
+        </section>
+      </main>
+
+      <footer class="site-footer">
+        <div class="row">
+          <div class="left">
+            <span class="brand-logo" style="width: 20px; height: 20px; font-size: 11px;">S</span>
+            <span>SyncFlix. Minimal UI. Maximum Synchronization.</span>
+          </div>
+          <span class="right">© 2026 SyncFlix</span>
+        </div>
+      </footer>
+    </div>
+
+    <div class="preview-tag">Lenis preview</div>
+
+    <!-- Lenis from CDN. 1.1.20 is the current stable. -->
+    <script src="https://cdn.jsdelivr.net/npm/lenis@1.1.20/dist/lenis.min.js"></script>
+    <script>
+      (function () {
+        // Reduced motion: skip Lenis entirely; native scroll behaves correctly.
+        const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+        if (reduce) {
+          // Reveals still want to run, just instantly
+          document.querySelectorAll('.reveal').forEach((el) => el.classList.add('in'));
+          return;
+        }
+
+        // The single piece of Lenis wiring:
+        //   - wheel/touch on window drives the smoothed scrollY
+        //   - lerp 0.1 is the sweet spot from Lenis docs (lower = snappier)
+        //   - smoothWheel already does what the basic example needs
+        const lenis = new Lenis({
+          lerp: 0.1,
+          wheelMultiplier: 1,
+          touchMultiplier: 1.2,
+          smoothWheel: true,
+        });
+
+        // The whole rAF loop — Lenis reads "how much time elapsed" and
+        // updates scroll. If you stop calling this, scrolling freezes.
+        function raf(time) {
+          lenis.raf(time);
+          requestAnimationFrame(raf);
+        }
+        requestAnimationFrame(raf);
+
+        // Anchor smooth-scroll. Mirrors what GSAP ScrollSmoother did:
+        //   e.preventDefault()
+        //   lenis.scrollTo(href, { offset: -88 })
+        // 88 = your fixed header height, same offset the real landing uses.
+        document.querySelectorAll('a[href^="#"]').forEach((a) => {
+          a.addEventListener('click', (e) => {
+            const href = a.getAttribute('href');
+            if (!href || href === '#') return;
+            const target = document.querySelector(href);
+            if (!target) return;
+            e.preventDefault();
+            lenis.scrollTo(target, { offset: -88, lock: false });
+          });
+        });
+
+        // Reveal-on-scroll. In production this is ScrollTrigger, but for a
+        // preview an IntersectionObserver is the honest equivalent: it sees
+        // the same viewport state the user sees.
+        const io = new IntersectionObserver(
+          (entries) => {
+            entries.forEach((entry) => {
+              if (entry.isIntersecting) {
+                entry.target.classList.add('in');
+                io.unobserve(entry.target);
+              }
+            });
+          },
+          { threshold: 0.12, rootMargin: '0px 0px -8% 0px' }
+        );
+        document.querySelectorAll('.reveal').forEach((el) => io.observe(el));
+      })();
+    </script>
+  </body>
+</html>

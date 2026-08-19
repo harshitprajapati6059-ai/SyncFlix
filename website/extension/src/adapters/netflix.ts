@@ -72,25 +72,36 @@ export const netflixAdapter: PlatformAdapter = {
   // seeking instead.
   canNudgeRate: false,
 
-  // The player view is pinned to the viewport and its <video> is sized in
-  // pixels, so neither notices the document getting narrower on its own - the
-  // picture would keep its old width and lose its right-hand edge behind the
-  // sidebar. Re-pinning both to the box they now have puts the whole frame back
-  // on screen, letterboxed by `contain` rather than cropped.
+  // Netflix is a DRM platform, and a transformed page cannot show protected
+  // video: Chrome loses the protected overlay path and paints the picture
+  // black while the audio plays on. It also does not need the transform - its
+  // player is absolutely positioned against a relatively positioned <body>, so
+  // it already measures the narrowed document rather than the window. See
+  // avoidRootTransform.
+  avoidRootTransform: true,
+
+  // The player view is absolutely positioned inside the document, so it
+  // already narrows with it - the widths below are belt and braces. What the
+  // sheet must NOT do is touch the <video>'s left/top: Netflix centres it with
+  // left/top 50% plus a translate(-50%, -50%), and zeroing the offsets leaves
+  // the translate behind, centring the picture on the container's top-left
+  // corner and throwing three quarters of the frame off screen.
   dockedCss: `
     .watch-video,
-    .watch-video--player-view,
-    .nfp {
+    .watch-video--player-view {
       width: 100% !important;
       left: 0 !important;
-      right: 0 !important;
+      right: auto !important;
     }
     .watch-video video {
       width: 100% !important;
       height: 100% !important;
-      left: 0 !important;
-      top: 0 !important;
       object-fit: contain !important;
+    }
+    /* Subtitles are laid out in pixels against the old width. */
+    .player-timedtext {
+      width: 100% !important;
+      left: 0 !important;
     }
   `,
 };

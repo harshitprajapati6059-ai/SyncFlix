@@ -75,9 +75,22 @@ export function sendRoomInfoToExtension(info: RoomInfoForExtension): void {
   post('ROOM_INFO', info);
 }
 
+/**
+ * The call to carry into the sidebar, if this tab is on one.
+ *
+ * Media can't be moved between documents, so a handover during a call is
+ * always a leave and a re-join. What travels is the shape of it - camera and
+ * mic as they were - so the panel comes up the way the tab went down instead
+ * of dropping the user on a "Join call" button with their camera off.
+ */
+export interface CallHandoffForExtension {
+  camera: boolean;
+  mic: boolean;
+}
+
 /** Ask the extension to dock the room into the streaming tab. */
-export function openExtensionSidebar(): void {
-  post('OPEN_SIDEBAR');
+export function openExtensionSidebar(call?: CallHandoffForExtension): void {
+  post('OPEN_SIDEBAR', call ? { call } : undefined);
 }
 
 /** Ask the extension to tear the sidebar down and hand the room back. */

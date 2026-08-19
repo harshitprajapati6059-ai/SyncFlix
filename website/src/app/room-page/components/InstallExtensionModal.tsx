@@ -108,7 +108,9 @@ export default function InstallExtensionModal({ open, onClose }: InstallExtensio
                     <step.icon size={12} className="text-muted-foreground shrink-0" />
                     {step.title}
                   </p>
-                  <p className="text-xs text-muted-foreground leading-relaxed mt-0.5">{step.body}</p>
+                  <p className="text-xs text-muted-foreground leading-relaxed mt-0.5">
+                    {step.body}
+                  </p>
                 </div>
               </li>
             ))}

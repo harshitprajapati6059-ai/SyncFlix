@@ -21,7 +21,10 @@ const nextConfig = {
     '*.loca.lt',
   ],
   devIndicators: false,
-  productionBrowserSourceMaps: true,
+  // Off by default: generating them lengthens every production build, and the
+  // maps are then served publicly. Set BROWSER_SOURCE_MAPS=1 for a build you
+  // actually need to debug minified stack traces from.
+  productionBrowserSourceMaps: process.env.BROWSER_SOURCE_MAPS === '1',
   distDir: process.env.DIST_DIR || '.next',
   typescript: {
     ignoreBuildErrors: true,
@@ -40,13 +43,6 @@ const nextConfig = {
       dev: dev
     }
   ) {
-    config.module.rules.push({
-      test: /\.(jsx|tsx)$/,
-      exclude: [/node_modules/],
-      use: [{
-        loader: '@dhiwise/component-tagger/nextLoader',
-      }],
-    });
     if (dev) {
       const ignoredPaths = (process.env.WATCH_IGNORED_PATHS || '')
         .split(',')

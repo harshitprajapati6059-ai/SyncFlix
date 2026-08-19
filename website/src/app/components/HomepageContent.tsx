@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useState, useTransition } from 'react';
 import { useRouter } from 'next/navigation';
 import { Plus, Hash, ArrowRight, Loader2, User, RefreshCw } from 'lucide-react';
 import { toast } from 'sonner';
@@ -12,8 +12,35 @@ import { setSessionIdentity } from '@/utils/session';
 export default function HomepageContent() {
   const router = useRouter();
   const [isCreating, setIsCreating] = useState(false);
+  const [isLeaving, startLeaving] = useTransition();
   // Prefilled with a random suggestion; the user can edit or re-roll it.
   const [username, setUsername] = useState(() => generateUsername());
+
+  /**
+   * Both buttons here navigate with router.push, which - unlike <Link> - does
+   * no prefetching of its own. Without this the click is where the destination
+   * route is first discovered, downloaded and evaluated, and the room page in
+   * particular is the heaviest screen in the app. Warming both here means the
+   * click has nothing left to fetch.
+   *
+   * Deferred to an idle callback so it competes with nothing: this screen is a
+   * name field and two buttons, and the reader has to type before either does
+   * anything, which is far more time than the fetches need.
+   */
+  useEffect(() => {
+    const warm = () => {
+      router.prefetch('/room-page');
+      router.prefetch('/join-room');
+    };
+    const hasIdle = typeof window.requestIdleCallback === 'function';
+    const handle = hasIdle
+      ? window.requestIdleCallback(warm, { timeout: 2000 })
+      : window.setTimeout(warm, 300);
+    return () => {
+      if (hasIdle) window.cancelIdleCallback(handle as number);
+      else clearTimeout(handle);
+    };
+  }, [router]);
 
   const handleCreateRoom = async () => {
     if (isCreating) return;
@@ -40,8 +67,11 @@ export default function HomepageContent() {
     }
   };
 
+  // In a transition so the button can say it is working. A bare router.push
+  // leaves the old screen on display, unchanged, until the next one is ready -
+  // which reads as a dead click rather than as a page that is loading.
   const handleJoinRoom = () => {
-    router.push('/join-room');
+    startLeaving(() => router.push('/join-room'));
   };
 
   return (
@@ -121,12 +151,21 @@ export default function HomepageContent() {
 
           <button
             onClick={handleJoinRoom}
-            disabled={isCreating}
+            disabled={isCreating || isLeaving}
             className="btn-secondary w-full py-3.5 text-sm font-semibold"
           >
-            <Hash size={16} />
-            Join Room
-            <ArrowRight size={14} className="ml-auto opacity-50" />
+            {isLeaving ? (
+              <>
+                <Loader2 size={16} className="animate-spin" />
+                Opening...
+              </>
+            ) : (
+              <>
+                <Hash size={16} />
+                Join Room
+                <ArrowRight size={14} className="ml-auto opacity-50" />
+              </>
+            )}
           </button>
         </div>
 

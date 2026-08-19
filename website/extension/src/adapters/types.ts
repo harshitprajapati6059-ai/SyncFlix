@@ -77,4 +77,26 @@ export interface PlatformAdapter {
    * plain reflow is enough.
    */
   dockedCss?: string;
+  /**
+   * Set where the page must not be given a transform while the sidebar is
+   * docked.
+   *
+   * The dock narrows <html> and, by default, also puts `transform:
+   * translateX(0)` on it - not to move anything, but because a transformed
+   * element becomes the containing block for its fixed-position descendants,
+   * which is what stops a player pinned to the viewport from keeping its full
+   * width and sliding under the panel.
+   *
+   * The cost is invisible until it isn't: a transform forces the page into a
+   * composited layer, and Chrome cannot route hardware-protected video through
+   * its protected overlay inside one. On a DRM platform the picture goes black
+   * while the audio carries on playing. Where the player is positioned in a way
+   * that already respects the narrower document - Netflix lays its player out
+   * against a relatively positioned <body> - the transform buys nothing and
+   * costs the picture, so it is left off.
+   *
+   * Anything genuinely fixed on such a platform keeps its full width and passes
+   * under the panel, which is the trade being made here.
+   */
+  avoidRootTransform?: boolean;
 }

@@ -314,7 +314,7 @@ export default function ChatPanel() {
             title={notifyTitle}
             aria-label={notifyTitle}
             aria-pressed={notifyingOn}
-            className={`shrink-0 p-1 rounded-lg transition-colors duration-150 disabled:opacity-40 disabled:cursor-not-allowed ${
+            className={`shrink-0 tap-44 p-1 rounded-lg transition-colors duration-150 disabled:opacity-40 disabled:cursor-not-allowed ${
               notifyingOn ? 'text-primary' : 'text-muted-foreground hover:text-foreground'
             }`}
           >
@@ -453,13 +453,15 @@ export default function ChatPanel() {
               onKeyDown={handleKeyDown}
               placeholder={replyTo ? `Reply to ${replyTo.username}...` : 'Message...'}
               maxLength={MAX_MESSAGE_LENGTH}
-              className="flex-1 min-w-0 bg-transparent text-xs text-foreground placeholder:text-muted-foreground outline-none"
+              // text-base below sm keeps iOS from zooming the room in the
+              // moment this is focused; see .input-field for the full note.
+              className="flex-1 min-w-0 bg-transparent text-base sm:text-xs text-foreground placeholder:text-muted-foreground outline-none"
             />
             <button
               type="button"
               onClick={() => insertAtCaret('@')}
               aria-label="Mention someone"
-              className="shrink-0 p-1 rounded-lg text-muted-foreground hover:text-primary transition-all duration-150 active:scale-95"
+              className="shrink-0 tap-44 p-1 rounded-lg text-muted-foreground hover:text-primary transition-all duration-150 active:scale-95"
             >
               <AtSign size={14} />
             </button>
@@ -472,7 +474,7 @@ export default function ChatPanel() {
             <button
               onClick={handleSend}
               disabled={!input.trim()}
-              className="shrink-0 p-1 rounded-lg text-muted-foreground hover:text-primary disabled:opacity-30 transition-all duration-150 active:scale-95"
+              className="shrink-0 tap-44 p-1 rounded-lg text-muted-foreground hover:text-primary disabled:opacity-30 transition-all duration-150 active:scale-95"
               aria-label="Send message"
             >
               <Send size={13} />

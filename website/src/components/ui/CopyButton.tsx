@@ -49,7 +49,7 @@ export default function CopyButton({
       // Nothing to put on the clipboard until the value resolves (room code
       // loading, invite URL waiting on the browser origin).
       disabled={!value}
-      className={`btn-ghost ${children ? 'px-2.5 py-1.5' : 'p-1.5'} rounded-lg ${className}`}
+      className={`btn-ghost tap-44 ${children ? 'px-2.5 py-1.5' : 'p-1.5'} rounded-lg ${className}`}
       aria-label={`Copy ${label ?? 'value'}`}
       title={title ?? `Copy ${label ?? ''}`}
     >

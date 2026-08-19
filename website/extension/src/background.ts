@@ -21,6 +21,7 @@ import {
   COMPANION_PORT,
   PLAYER_PORT,
   SIDEBAR_PORT,
+  type CallHandoff,
   type ExtensionStatePayload,
   type PortMessage,
   type RoomInfo,
@@ -212,7 +213,7 @@ function pickSidebarTab(): number | null {
  * Focusing is not a nicety: the request usually comes from the room tab, and a
  * sidebar that opened in a background tab would look like nothing happened.
  */
-async function openSidebar(): Promise<boolean> {
+async function openSidebar(call?: CallHandoff): Promise<boolean> {
   const tabId = pickSidebarTab();
   if (tabId === null || !roomInfo) return false;
 
@@ -222,9 +223,12 @@ async function openSidebar(): Promise<boolean> {
   sidebarPorts.forEach((port, id) => {
     if (id !== tabId) port.postMessage({ type: 'CLOSE_SIDEBAR' } satisfies PortMessage);
   });
+  // `call` rides along with this one request and is never stored: it says what
+  // was happening a second ago, which is not something a re-dock hours later
+  // should act on. See CallHandoff.
   sidebarPorts
     .get(tabId)
-    ?.postMessage({ type: 'OPEN_SIDEBAR', payload: roomInfo } satisfies PortMessage);
+    ?.postMessage({ type: 'OPEN_SIDEBAR', payload: roomInfo, call } satisfies PortMessage);
 
   try {
     const tab = await chrome.tabs.update(tabId, { active: true });
@@ -282,7 +286,7 @@ chrome.runtime.onConnect.addListener((port) => {
       } else if (msg.type === 'ROOM_INFO') {
         setRoomInfo(msg.payload);
       } else if (msg.type === 'OPEN_SIDEBAR') {
-        void openSidebar();
+        void openSidebar(msg.call);
       } else if (msg.type === 'CLOSE_SIDEBAR') {
         closeSidebars();
       }

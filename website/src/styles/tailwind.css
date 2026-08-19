@@ -36,6 +36,20 @@
     --status-host-bg: #a78bfa1a;
     --status-viewer: #38bdf8;
     --status-viewer-bg: #38bdf81a;
+
+    /* Tab accents.
+       The room's tab bar fills its pill with the colour of wherever you are, so
+       the bar answers "which panel am I in" before the label is read. Four of
+       the five are status colours from just above, reused so the bar stays
+       inside the vocabulary the rest of the room already speaks - a viewer is
+       blue in the user list and Users is blue in the bar. Playback is the one
+       new hue, because it is the only destination no status describes, and it
+       exists only below md where the bar carries a fifth tab. */
+    --tab-playback: #f472b6;
+    --tab-users: var(--status-viewer);
+    --tab-video: var(--status-host);
+    --tab-chat: var(--status-synced);
+    --tab-events: var(--status-warning);
   }
 
   * {
@@ -108,6 +122,58 @@
 }
 
 @layer utilities {
+  /* ── Safe areas ───────────────────────────────────────────────────────────
+     Only meaningful because the viewport is declared viewport-fit: cover (see
+     app/layout.tsx). Off a notched device every inset resolves to 0px, so these
+     are inert on desktop rather than something to apply conditionally.
+
+     Anything pinned to a screen edge uses one of these: the room header at the
+     top, the mobile tab bar and the chat composer at the bottom. `pad-b-safe`
+     adds to existing padding rather than replacing it, so a bar keeps its own
+     breathing room and merely clears the home indicator on top of that. */
+  .pad-t-safe {
+    padding-top: env(safe-area-inset-top);
+  }
+  .pad-b-safe {
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  .pad-x-safe {
+    padding-left: env(safe-area-inset-left);
+    padding-right: env(safe-area-inset-right);
+  }
+
+  /* ── Touch targets ────────────────────────────────────────────────────────
+     Apple asks for 44pt, Android for 48dp. Icon buttons here are drawn from a
+     13-16px glyph, so the visible control is nowhere near either.
+
+     This grows the button itself rather than laying an invisible pseudo-element
+     over it. The overlay trick keeps the layout identical, which is its appeal,
+     but a 44px hit area centred on a 22px button reaches 11px past its own
+     edges - and in a row like the chat message actions, where the buttons sit a
+     few pixels apart, those areas overlap. Whichever one paints last then
+     swallows its neighbour's taps, which is a worse bug than the one being
+     fixed and an invisible one.
+
+     Real size costs a little space on phones and is what makes the target
+     honest. Scoped to coarse pointers, so the dense desktop toolbars these same
+     buttons sit in are untouched.
+
+     Deliberately does not set `display`. It did, to centre the glyph, and that
+     put it in a fight with every `hidden` / `sm:hidden` on the same element:
+     both are one-class utilities setting the same property, so the later rule
+     simply won and a control meant for desktop only reappeared on phones -
+     which is exactly how a second share button turned up in the room header.
+     The centring below is inert unless the element is already a flex container
+     (btn-ghost is), and a bare <button> centres its own content anyway. */
+  @media (pointer: coarse) {
+    .tap-44 {
+      min-width: 44px;
+      min-height: 44px;
+      align-items: center;
+      justify-content: center;
+    }
+  }
+
   .animate-reaction-float {
     animation: syncflix-reaction-float 4s ease-out forwards;
     will-change: transform, opacity;
@@ -119,6 +185,121 @@
     .animate-reaction-float {
       animation: syncflix-reaction-float 4s linear forwards;
       animation-name: syncflix-reaction-fade;
+    }
+  }
+
+  /* ── Sliding panes ────────────────────────────────────────────────────────
+     The room's tabbed panels, stacked on top of each other and placed by where
+     they sit in the tab order: everything left of the open tab waits off the
+     left edge, everything right of it off the right. Switching tabs only
+     changes which one is `active`, and the panel you came from leaves towards
+     the side you came from - so the motion says which direction you moved
+     through the bar, rather than just that something changed.
+
+     Position is a data attribute rather than a class per state because it is
+     one value with three cases, and because it reads the same way in the DOM as
+     it does in React.
+
+     `active` deliberately resolves to `transform: none` and `filter: none`
+     rather than the identity `translateX(0) blur(0)`. Any transform or filter
+     other than none makes the element a containing block for fixed-position
+     descendants, and the panels host popovers and the call surface. The
+     identity values would look identical and quietly re-anchor all of them. */
+  .pane-track {
+    position: relative;
+  }
+
+  .pane,
+  .pane-mobile {
+    transition:
+      transform 420ms cubic-bezier(0.32, 0.72, 0, 1),
+      opacity 420ms cubic-bezier(0.32, 0.72, 0, 1),
+      filter 420ms cubic-bezier(0.32, 0.72, 0, 1);
+    backface-visibility: hidden;
+  }
+
+  .pane {
+    position: absolute;
+    inset: 0;
+  }
+
+  .pane[data-pos='active'] {
+    transform: none;
+    filter: none;
+    opacity: 1;
+  }
+
+  .pane[data-pos='before'] {
+    transform: translateX(-100%) scale(0.95);
+    filter: blur(8px);
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .pane[data-pos='after'] {
+    transform: translateX(100%) scale(0.95);
+    filter: blur(8px);
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  /* The two room columns are the same idea one level up, but only on a phone.
+     From md they are side by side and both are always on screen, so they must
+     drop every transform and go back to being ordinary flex children. */
+  @media (max-width: 767px) {
+    .pane-mobile {
+      position: absolute;
+      inset: 0;
+    }
+
+    .pane-mobile[data-pos='active'] {
+      transform: none;
+      filter: none;
+      opacity: 1;
+    }
+
+    .pane-mobile[data-pos='before'] {
+      transform: translateX(-100%) scale(0.95);
+      filter: blur(8px);
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    .pane-mobile[data-pos='after'] {
+      transform: translateX(100%) scale(0.95);
+      filter: blur(8px);
+      opacity: 0;
+      pointer-events: none;
+    }
+  }
+
+  /* The pill that fills in behind the open tab. Overshoots slightly on the way,
+     which is what makes it read as one object being moved rather than a
+     rectangle being redrawn in a new place. */
+  .smooth-tab-pill {
+    transition:
+      transform 420ms cubic-bezier(0.34, 1.4, 0.64, 1),
+      width 420ms cubic-bezier(0.34, 1.4, 0.64, 1),
+      background-color 340ms ease,
+      opacity 200ms ease;
+  }
+
+  /* The travel is the decoration here; the destination is the point. Asked for
+     less motion, the panels cut straight to it and only the colour still
+     fades. */
+  @media (prefers-reduced-motion: reduce) {
+    .pane,
+    .pane-mobile,
+    .smooth-tab-pill {
+      transition-duration: 1ms;
+    }
+
+    .pane[data-pos='before'],
+    .pane[data-pos='after'],
+    .pane-mobile[data-pos='before'],
+    .pane-mobile[data-pos='after'] {
+      transform: none;
+      filter: none;
     }
   }
 
@@ -291,9 +472,14 @@
     @apply bg-card border border-border rounded-2xl;
   }
 
+  /* text-base below sm is not a style choice. iOS Safari zooms the page in on
+     any input it focuses whose font-size is under 16px, and never zooms back
+     out - so a single tap on a 14px field left the whole room scaled up with
+     no way back except a manual pinch. 16px on phones, and the tighter 14px
+     from sm up where no browser does this. */
   .input-field {
     @apply w-full bg-input border border-border rounded-xl px-4 py-3
-           text-foreground text-sm placeholder:text-muted-foreground
+           text-foreground text-base sm:text-sm placeholder:text-muted-foreground
            focus:outline-none focus:border-ring focus:ring-1 focus:ring-ring
            transition-all duration-150;
   }

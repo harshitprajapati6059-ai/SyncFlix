@@ -23,7 +23,8 @@ export default function LiquidEther({
   autoIntensity = 2.2,
   takeoverDuration = 0.25,
   autoResumeDelay = 1000,
-  autoRampDuration = 0.6
+  autoRampDuration = 0.6,
+  paused = false
 }) {
   const mountRef = useRef(null);
   const webglRef = useRef(null);
@@ -32,6 +33,10 @@ export default function LiquidEther({
   const intersectionObserverRef = useRef(null);
   const isVisibleRef = useRef(true);
   const resizeRafRef = useRef(null);
+  // Read by the IntersectionObserver and the visibility handler, both of which
+  // are created once and would otherwise capture the mount-time value.
+  const pausedRef = useRef(paused);
+  pausedRef.current = paused;
 
   useEffect(() => {
     if (!mountRef.current) return;
@@ -96,7 +101,10 @@ export default function LiquidEther({
         this.pixelRatio = Math.min(window.devicePixelRatio || 1, this.isMobile ? 1 : 2);
         this.qualityScale = this.isMobile ? 0.6 : 1;
         this.resize();
-        this.renderer = new THREE.WebGLRenderer({ antialias: !this.isMobile, alpha: true });
+        // No MSAA anywhere: every pixel of this effect is a soft, out-of-focus
+        // gradient with no geometry edges to smooth, so multisampling a
+        // full-viewport canvas costs fill rate for nothing visible.
+        this.renderer = new THREE.WebGLRenderer({ antialias: false, alpha: true });
         this.renderer.autoClear = false;
         this.renderer.setClearColor(new THREE.Color(0x000000), 0);
         this.renderer.setPixelRatio(this.pixelRatio);
@@ -804,8 +812,12 @@ export default function LiquidEther({
         this.createShaderPass();
       }
       getFloatType() {
-        const isIOS = /(iPad|iPhone|iPod)/i.test(navigator.userAgent);
-        return isIOS ? THREE.HalfFloatType : THREE.FloatType;
+        // Half float everywhere, not just on iOS. The sim stores velocity and
+        // pressure in a low, well-bounded range, so the extra mantissa of a
+        // full float buys no visible precision - but plenty of GPUs either
+        // emulate linear filtering of full-float targets or run it at a
+        // fraction of the half-float rate, and every pass here filters.
+        return THREE.HalfFloatType;
       }
       createAllFBO() {
         const type = this.getFloatType();
@@ -992,12 +1004,18 @@ export default function LiquidEther({
           const hidden = document.hidden;
           if (hidden) {
             this.pause();
-          } else if (isVisibleRef.current) {
+          } else if (isVisibleRef.current && !pausedRef.current) {
             this.start();
           }
         };
         document.addEventListener('visibilitychange', this._onVisibility);
         this.running = false;
+        // The GL programs are not linked until something is actually drawn, and
+        // linking them is a synchronous main-thread stall. `warm` gates the
+        // loop so that stall can be scheduled deliberately (see warmup) rather
+        // than landing on whatever frame start() happens to be called from.
+        this.warm = false;
+        this.wantsStart = false;
       }
       init() {
         this.props.$wrapper.prepend(Common.renderer.domElement);
@@ -1028,11 +1046,31 @@ export default function LiquidEther({
       }
       start() {
         if (this.running) return;
+        // Before the warm-up frame, record the intent instead of drawing: the
+        // caller (mount, IntersectionObserver, tab regaining focus) gets the
+        // loop as soon as warmup() runs.
+        if (!this.warm) {
+          this.wantsStart = true;
+          return;
+        }
         this.running = true;
         this._loop();
       }
+      // First draw, and with it all shader compilation and the first touch of
+      // every FBO. Call this from an idle callback so it stays clear of the
+      // frames where the page is still hydrating and the hero entrance plays.
+      warmup() {
+        if (this.warm) return;
+        this.warm = true;
+        this.render();
+        if (this.wantsStart) {
+          this.wantsStart = false;
+          this.start();
+        }
+      }
       pause() {
         this.running = false;
+        this.wantsStart = false;
         if (rafRef.current) {
           cancelAnimationFrame(rafRef.current);
           rafRef.current = null;
@@ -1093,7 +1131,13 @@ export default function LiquidEther({
     };
     applyOptionsFromProps();
 
-    webgl.start();
+    // Queues the loop; nothing is drawn until the warm-up below runs.
+    if (!pausedRef.current) webgl.start();
+
+    const hasIdle = typeof window.requestIdleCallback === 'function';
+    const warmupHandle = hasIdle
+      ? window.requestIdleCallback(() => webgl.warmup(), { timeout: 2000 })
+      : window.setTimeout(() => webgl.warmup(), 200);
 
     // IntersectionObserver to pause rendering when not visible
     const io = new IntersectionObserver(
@@ -1102,7 +1146,7 @@ export default function LiquidEther({
         const isVisible = entry.isIntersecting && entry.intersectionRatio > 0;
         isVisibleRef.current = isVisible;
         if (!webglRef.current) return;
-        if (isVisible && !document.hidden) {
+        if (isVisible && !document.hidden && !pausedRef.current) {
           webglRef.current.start();
         } else {
           webglRef.current.pause();
@@ -1126,6 +1170,8 @@ export default function LiquidEther({
 
     return () => {
       if (rafRef.current) cancelAnimationFrame(rafRef.current);
+      if (hasIdle) window.cancelIdleCallback(warmupHandle);
+      else clearTimeout(warmupHandle);
       if (resizeObserverRef.current) {
         try {
           resizeObserverRef.current.disconnect();
@@ -1164,6 +1210,17 @@ export default function LiquidEther({
     autoResumeDelay,
     autoRampDuration
   ]);
+
+  // A full-viewport fluid simulation is the most expensive thing on the page,
+  // and it keeps running right through a route change - competing for the main
+  // thread with exactly the work that has to finish before the next screen can
+  // paint. `paused` lets the page stand it down for the duration of that work.
+  useEffect(() => {
+    const webgl = webglRef.current;
+    if (!webgl) return;
+    if (paused) webgl.pause();
+    else if (isVisibleRef.current && !document.hidden) webgl.start();
+  }, [paused]);
 
   useEffect(() => {
     const webgl = webglRef.current;

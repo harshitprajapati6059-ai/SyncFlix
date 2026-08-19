@@ -22,6 +22,7 @@ import {
   EXT_SOURCE,
   PAGE_SOURCE,
   PROTOCOL_VERSION,
+  type CallHandoff,
   type ExtensionStatePayload,
   type PortMessage,
   type RoomInfo,
@@ -121,7 +122,13 @@ window.addEventListener('message', (event: MessageEvent) => {
       } satisfies PortMessage);
     }
   } else if (data.type === 'OPEN_SIDEBAR') {
-    port?.postMessage({ type: 'OPEN_SIDEBAR' } satisfies PortMessage);
+    // A call in progress travels with the request, so the panel can resume it.
+    // Absent when the room tab wasn't on a call, which is the ordinary case.
+    const { call } = (data.payload ?? {}) as { call?: CallHandoff };
+    port?.postMessage({
+      type: 'OPEN_SIDEBAR',
+      ...(call ? { call: { camera: call.camera === true, mic: call.mic === true } } : {}),
+    } satisfies PortMessage);
   } else if (data.type === 'CLOSE_SIDEBAR') {
     port?.postMessage({ type: 'CLOSE_SIDEBAR' } satisfies PortMessage);
   }

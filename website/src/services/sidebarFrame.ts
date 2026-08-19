@@ -11,7 +11,7 @@
 
 const COMPANION_SOURCE = 'syncflix-companion';
 
-type CompanionCommand = 'SIDEBAR_COLLAPSE' | 'SIDEBAR_CLOSE';
+type CompanionCommand = 'SIDEBAR_COLLAPSE' | 'SIDEBAR_CLOSE' | 'SIDEBAR_READY';
 
 /**
  * True when this document is the docked panel rather than a room tab.
@@ -31,6 +31,20 @@ function send(type: CompanionCommand): void {
   // are two bare commands, and the receiving script acts on them only after
   // checking they came from the frame it created.
   window.parent.postMessage({ source: COMPANION_SOURCE, type }, '*');
+}
+
+/**
+ * Tell the extension the room is actually running in here.
+ *
+ * The extension has no other way to know. An iframe's `load` event fires for
+ * Chrome's own error page exactly as it does for a room, and a navigation the
+ * browser refuses outright - which is what a streaming site framing a room on a
+ * local address gets - fires no error event at all. Without this the panel
+ * would sit there as a grey box with a broken-page glyph in it, which reads as
+ * a broken call rather than a page that was never allowed to load.
+ */
+export function announceSidebarReady(): void {
+  send('SIDEBAR_READY');
 }
 
 /** Slide the panel away and give the page its width back, staying in the call. */

@@ -1,1 +1,16 @@
-{}
+{
+  "name": "syncflix-root",
+  "private": true,
+  "comment": "The app lives in website/. These forward the commands there so they work from the repo root too - running them from website/ directly is equivalent. Netlify is unaffected: netlify.toml sets base = \"website\", so it never reads this file.",
+  "scripts": {
+    "dev": "npm --prefix website run dev",
+    "dev:webpack": "npm --prefix website run dev:webpack",
+    "build": "npm --prefix website run build",
+    "start": "npm --prefix website run start",
+    "serve": "npm --prefix website run serve",
+    "lint": "npm --prefix website run lint",
+    "lint:fix": "npm --prefix website run lint:fix",
+    "format": "npm --prefix website run format",
+    "type-check": "npm --prefix website run type-check"
+  }
+}

@@ -2,10 +2,7 @@
 
 import React, { ReactNode, useCallback, useLayoutEffect, useRef, useState } from 'react';
 import gsap from 'gsap';
-import { ScrollSmoother } from 'gsap/ScrollSmoother';
 import './ScrollStack.css';
-
-gsap.registerPlugin(ScrollSmoother);
 
 export const ScrollStackItem = ({
   children,
@@ -102,12 +99,13 @@ const ScrollStack = ({
 
   const getScrollData = useCallback(() => {
     if (useWindowScroll) {
-      // With ScrollSmoother active, the visual position is the *smoothed*
-      // value (scrollTop() returns -currentY, the rendered offset), not
-      // window.scrollY - pin math must follow what the eye sees.
-      const smoother = ScrollSmoother.get();
+      // Lenis smooths by driving the real document scroll, so window.scrollY
+      // *is* the rendered offset - no separate smoothed value to ask for. The
+      // one requirement is that this runs after Lenis has written the frame's
+      // position, which the landing page guarantees by putting Lenis at the
+      // head of the same gsap.ticker list this component's update rides on.
       return {
-        scrollTop: smoother ? smoother.scrollTop() : window.scrollY,
+        scrollTop: window.scrollY,
         containerHeight: window.innerHeight,
       };
     }
@@ -288,10 +286,11 @@ const ScrollStack = ({
       };
     }
 
-    // Window mode rides the page-level ScrollSmoother (created by the landing
-    // page): a gsap.ticker callback keeps the pin math in lockstep with the
-    // smoothed scroll position on GSAP's single rAF loop. The ticker now only
-    // reads cached geometry, so idle frames cost nothing.
+    // Window mode rides the page-level Lenis (created by the landing page):
+    // a gsap.ticker callback keeps the pin math in lockstep with the smoothed
+    // scroll position on GSAP's single rAF loop, which Lenis also runs on and
+    // always ticks first. The ticker only reads cached geometry, so idle
+    // frames cost nothing.
     let cleanupScroll: (() => void) | undefined;
     if (useWindowScroll) {
       const update = () => updateCardTransforms();

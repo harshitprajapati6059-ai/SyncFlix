@@ -347,7 +347,7 @@ export default function ChatMessageRow({
                   type="button"
                   onClick={() => setPanelOpen((open) => !open)}
                   aria-label="React to message"
-                  className="p-1 rounded-lg text-muted-foreground hover:text-primary transition-colors"
+                  className="tap-44 p-1 rounded-lg text-muted-foreground hover:text-primary transition-colors"
                 >
                   <SmilePlus size={13} />
                 </button>
@@ -355,7 +355,7 @@ export default function ChatMessageRow({
                   type="button"
                   onClick={() => onReply(message)}
                   aria-label="Reply to message"
-                  className="p-1 rounded-lg text-muted-foreground hover:text-primary transition-colors"
+                  className="tap-44 p-1 rounded-lg text-muted-foreground hover:text-primary transition-colors"
                 >
                   <CornerUpLeft size={13} />
                 </button>
@@ -366,7 +366,7 @@ export default function ChatMessageRow({
               onClick={() => setPanelOpen((open) => !open)}
               aria-label="More actions"
               aria-expanded={panelOpen}
-              className="p-1 rounded-lg text-muted-foreground hover:text-foreground transition-colors"
+              className="tap-44 p-1 rounded-lg text-muted-foreground hover:text-foreground transition-colors"
             >
               <MoreVertical size={13} />
             </button>
@@ -389,7 +389,7 @@ export default function ChatMessageRow({
                     key={`quick-${emoji}`}
                     type="button"
                     onClick={() => react(emoji)}
-                    className="p-1 rounded-full hover:bg-muted transition-all duration-100 active:scale-90"
+                    className="tap-44 p-1 rounded-full hover:bg-muted transition-all duration-100 active:scale-90"
                     aria-label={`React ${emoji}`}
                   >
                     <AppleEmojiText text={emoji} size={18} />

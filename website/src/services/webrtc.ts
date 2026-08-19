@@ -41,6 +41,7 @@
  */
 
 import { installMediaDiagnostics } from './mediaDiagnostics';
+import { fallbackIceConfig, loadIceServers, type IceConfig } from './iceServers';
 import type { RealtimeChannel } from './realtimeService';
 import type {
   CallMediaError,
@@ -49,45 +50,44 @@ import type {
   WebrtcSignalPayload,
 } from '@/types/room';
 
-/**
- * The frame size to ask the camera for, in the orientation the device is held.
- *
- * A phone in portrait sees a 9:16 scene. Asking it for 640×360 doesn't letterbox
- * that - the browser crops the sensor down to a landscape strip, so the top and
- * bottom of the person are gone before the frame ever reaches the wire and no
- * amount of work on the receiving end can put them back. Swapping the two on a
- * portrait handset spends the same pixel budget on the shape the camera actually
- * sees; tiles pillarbox it on arrival (see VideoCallTiles).
- *
- * Gated on a coarse pointer so a tall/narrow desktop window - which is still
- * pointing a landscape webcam at you - keeps the landscape capture.
- */
-function captureSize(): { width: number; height: number } {
-  const portrait =
-    typeof window !== 'undefined' &&
-    window.matchMedia?.('(orientation: portrait) and (pointer: coarse)').matches === true;
-  return portrait ? { width: 360, height: 640 } : { width: 640, height: 360 };
-}
-
 /** A phone or tablet: no hovering pointer, a camera on each face. */
 function hasCoarsePointer(): boolean {
   return typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches === true;
 }
 
 /**
- * Phones default to capturing at far higher resolution than a mesh call can
- * afford - every participant receives a copy of it, over mobile upload. Asking
- * for 640×360/24fps (or its portrait transpose) keeps a tile sharp while leaving
- * the link headroom, and `ideal` (not `exact`) means a device that can't do it
- * still gets a stream rather than an OverconstrainedError.
+ * How tall a frame to ask the camera for - and deliberately nothing about its
+ * shape.
  *
- * `aspectRatio` is what actually makes the portrait transpose stick. A camera's
- * native formats are all landscape, so a request for 360×640 by width and height
- * alone is scored against 640×480, 1280×720 and the rest, and the browser
- * happily answers a portrait request with the landscape format it considers
- * nearest - which is how a phone held upright ended up sending a 16:9 frame.
- * aspectRatio is the one constraint both Chrome and Safari satisfy by cropping
- * the sensor rather than by picking a format, so asking for 9:16 gets 9:16.
+ * The shape is the whole of the "why am I so zoomed in on my phone" problem. A
+ * camera has one field of view, the one its native format covers; every other
+ * ratio is that frame with the edges thrown away. `aspectRatio` is the one
+ * constraint both Chrome and Safari satisfy by *cropping the sensor* rather
+ * than by picking a nearer format, so asking a phone for the 9:16 its screen
+ * happens to be cuts away well over half the width of what it can see. What is
+ * left is a strip barely wider than a face - and it is gone before the frame
+ * reaches the wire, so no amount of work at the other end can put it back.
+ *
+ * Constraining height alone asks for a pixel budget instead. Nothing scores
+ * against width, so the browser answers with a whole native format in its own
+ * shape: 4:3 or 16:9 on Android and on desktop, the same transposed on iOS,
+ * which rotates capture with the handset. Full field of view either way.
+ *
+ * Shaping that frame to the box it lands in is then the receiving end's job,
+ * where it is reversible and can be done gently - see `fitClass` in
+ * VideoCallTiles, which crops only as far as it can without magnifying, and
+ * fills the rest with a blurred copy rather than cutting into a face.
+ *
+ * 480 on a handset, 360 on a desktop webcam: a mesh call sends one copy per
+ * participant over a mobile uplink, and the phone is where the frame is most
+ * likely to be portrait (fewer pixels for the same height) and the screen it
+ * arrives on largest relative to the tile.
+ */
+const captureHeight = (): number => (hasCoarsePointer() ? 480 : 360);
+
+/**
+ * `ideal` throughout, never `exact`: a device that cannot manage what is asked
+ * still gets a stream rather than an OverconstrainedError.
  */
 const videoConstraints = (target: {
   /** A camera picked from the device list - see switchCamera. */
@@ -95,32 +95,13 @@ const videoConstraints = (target: {
   /** Which way the camera faces, the only handle a phone offers before its
    *  device list is readable (labels and ids stay blank until permission). */
   facing: 'user' | 'environment';
-}): MediaTrackConstraints => {
-  const { width, height } = captureSize();
-  return {
-    // Never both: an exact device that happens to face the other way would
-    // fail the facingMode constraint and take the whole request with it.
-    ...(target.deviceId ? { deviceId: { exact: target.deviceId } } : { facingMode: target.facing }),
-    width: { ideal: width },
-    height: { ideal: height },
-    aspectRatio: { ideal: width / height },
-    frameRate: { ideal: 24, max: 30 },
-  };
-};
-
-/**
- * What a live track is actually sending, reshaped for the orientation the phone
- * is now held in. Only the shape moves - the device and the facing stay put, so
- * this can be applied to the track in place rather than reopening the camera.
- */
-const reshapeConstraints = (): MediaTrackConstraints => {
-  const { width, height } = captureSize();
-  return {
-    width: { ideal: width },
-    height: { ideal: height },
-    aspectRatio: { ideal: width / height },
-  };
-};
+}): MediaTrackConstraints => ({
+  // Never both: an exact device that happens to face the other way would
+  // fail the facingMode constraint and take the whole request with it.
+  ...(target.deviceId ? { deviceId: { exact: target.deviceId } } : { facingMode: target.facing }),
+  height: { ideal: captureHeight() },
+  frameRate: { ideal: 24, max: 30 },
+});
 
 /**
  * Joining a call must not touch how loud anything else on the machine is.
@@ -291,38 +272,24 @@ function mediaUnavailableReason(): CallMediaError | null {
 }
 
 /**
- * STUN alone cannot traverse symmetric NAT, which is common on mobile carriers
- * and corporate networks - those calls simply never connect without a relay.
- * OpenRelay is a free public TURN service (the project's cost goal rules out a
- * paid one by default); set NEXT_PUBLIC_TURN_* to point at your own if you'd
- * rather not depend on it.
+ * How long a join waits for the ICE servers before going ahead without them.
+ *
+ * The fetch is started when the call manager is created, so by the time anyone
+ * has pressed Join and been through the camera prompt it has almost always
+ * landed already and this waits for nothing. The bound is for the case where it
+ * has not: a relay makes a call across two networks possible, but waiting on a
+ * slow endpoint to say so must never be the reason a join feels broken. The
+ * servers are applied to any connection already built as soon as they arrive -
+ * see adoptIceConfig.
  */
-function buildIceServers(): RTCIceServer[] {
-  const servers: RTCIceServer[] = [
-    { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
-  ];
+const ICE_CONFIG_WAIT_MS = 2500;
 
-  const customUrl = process.env.NEXT_PUBLIC_TURN_URL;
-  if (customUrl) {
-    servers.push({
-      urls: customUrl.split(',').map((u) => u.trim()),
-      username: process.env.NEXT_PUBLIC_TURN_USERNAME,
-      credential: process.env.NEXT_PUBLIC_TURN_CREDENTIAL,
-    });
-    return servers;
-  }
-
-  servers.push({
-    urls: [
-      'turn:openrelay.metered.ca:80',
-      'turn:openrelay.metered.ca:443',
-      'turn:openrelay.metered.ca:443?transport=tcp',
-    ],
-    username: 'openrelayproject',
-    credential: 'openrelayproject',
-  });
-  return servers;
-}
+/**
+ * How long a connection may sit unconnected before the console says why it
+ * probably is. Past the first ICE restart and the first rebuild, so a call that
+ * was only ever going to take a few seconds never trips it.
+ */
+const RELAY_DIAGNOSTIC_AFTER_MS = 20000;
 
 /** Total in-call participants (including the joiner) above which a new join defaults to audio-only. */
 const VIDEO_PARTICIPANT_THRESHOLD = 5;
@@ -476,9 +443,33 @@ interface PeerEntry {
   greeted: boolean;
 }
 
+/**
+ * The camera and mic to come back on with, when a call is being resumed rather
+ * than started.
+ *
+ * Only the sidebar handover passes it: moving the room into the docked panel
+ * has to close the call in the tab and open it again in the frame - media
+ * cannot cross documents - and arriving with the camera on, or unmuted, when
+ * you were neither would make that plumbing everyone else's problem. Both
+ * default to on, which is exactly what a fresh join has always done.
+ */
+export interface JoinPreferences {
+  camera?: boolean;
+  mic?: boolean;
+}
+
 export interface CallManager {
-  join: () => Promise<void>;
-  leave: () => void;
+  join: (prefs?: JoinPreferences) => Promise<void>;
+  /**
+   * Hang up.
+   *
+   * `silent` is the sidebar handover and nothing else: the call is being closed
+   * here so that it can be opened in the docked frame under the same userId,
+   * which is a move rather than a departure. The ordinary goodbye would tell
+   * everyone else to drop a seat that is about to be - or already is - live
+   * again, and their `bye` handling closes the connection for good.
+   */
+  leave: (opts?: { silent?: boolean }) => void;
   toggleCamera: () => void;
   toggleMic: () => void;
   /** Switch between front/back camera. No-op on desktop or when the camera is off. */
@@ -494,8 +485,8 @@ export interface CallManager {
   onPeerStatusChange: (handler: PeerStatusHandler) => () => void;
   onLocalStateChange: (handler: LocalStateHandler) => () => void;
   onBandwidthSafeguard: (handler: BandwidthSafeguardHandler) => () => void;
-  /** Tear everything down - call on room disconnect. */
-  destroy: () => void;
+  /** Tear everything down - call on room disconnect. `silent` as for leave(). */
+  destroy: (opts?: { silent?: boolean }) => void;
 }
 
 function mapConnectionState(state: RTCPeerConnectionState): PeerConnectionStatus {
@@ -518,7 +509,25 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
   // No-op unless someone has switched tracing on in this browser profile, and
   // compiled out of production entirely - see mediaDiagnostics.
   installMediaDiagnostics();
-  const iceServers = buildIceServers();
+  /**
+   * The servers connections are built with. Starts as the local fallback and is
+   * replaced the moment the endpoint answers - which is asked for right here,
+   * on manager creation, rather than at join time, so that the first offer of
+   * the call already carries relay candidates.
+   */
+  let iceConfig: IceConfig = fallbackIceConfig();
+  let iceConfigLoaded = false;
+  const iceReady = loadIceServers()
+    .then((config) => {
+      iceConfig = config;
+      iceConfigLoaded = true;
+      adoptIceConfig();
+    })
+    .catch(() => {
+      // loadIceServers already falls back rather than rejecting; this is only
+      // here so an unexpected throw can't leave the promise unhandled.
+      iceConfigLoaded = true;
+    });
   const peers = new Map<string, PeerEntry>();
   const remoteStreams = new Map<string, MediaStream>();
   /** Serializes signal handling per peer - see handleSignal. */
@@ -536,6 +545,10 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
   /** Latest presence-derived roster, kept so the grace period can be re-applied. */
   let presencePeerIds = new Set<string>();
   let watchdog: ReturnType<typeof setInterval> | null = null;
+  /** True once any connection has gathered a candidate through the relay. */
+  let relayCandidateSeen = false;
+  /** So the relay diagnostic below is logged once per call, not every tick. */
+  let relayDiagnosticLogged = false;
 
   let localStream: MediaStream | null = null;
   let screenStream: MediaStream | null = null;
@@ -596,10 +609,15 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
   const localStateHandlers = new Set<LocalStateHandler>();
   const bandwidthSafeguardHandlers = new Set<BandwidthSafeguardHandler>();
 
-  const emitLocalState = () => {
+  /**
+   * `publish: false` keeps this local. Used by a silent leave: the seat we would
+   * be writing to is the sidebar's by then, and `inCall: false` on it is a lie
+   * that outlives us - see CallManager.leave.
+   */
+  const emitLocalState = (opts?: { publish?: boolean }) => {
     // Mirrors the same updatePresence() mechanism already used for username/role,
     // so UsersPanel and a video tile grid both read from one presence roster.
-    channel.updatePresence({ inCall, cameraOn, micOn, screenSharing });
+    if (opts?.publish !== false) channel.updatePresence({ inCall, cameraOn, micOn, screenSharing });
     const blocker = screenCaptureBlocker();
     const state: LocalCallState = {
       inCall,
@@ -654,27 +672,10 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
     navigator.mediaDevices?.addEventListener?.('devicechange', onDeviceChange);
   }
 
-  /**
-   * Turning the phone sideways changes which shape the capture should be.
-   *
-   * The camera doesn't notice - a track opened as 9:16 keeps sending 9:16 into a
-   * screen that is now 16:9, so the picture that filled the phone a moment ago
-   * is a tall sliver with black down both sides. Reshaping the live track costs
-   * nothing (it is a crop, not a new capture: no permission, no black frame, no
-   * renegotiation) and the tiles pick the new dimensions up from the <video>
-   * element's own `resize` event.
-   */
-  const orientationQuery =
-    typeof window !== 'undefined' ? (window.matchMedia?.('(orientation: portrait)') ?? null) : null;
-
-  const onOrientationChange = () => {
-    // localStream only ever holds the camera - a shared screen lives in its own
-    // stream and is not ours to reshape.
-    const track = localStream?.getVideoTracks()[0];
-    if (!track) return;
-    void track.applyConstraints(reshapeConstraints()).catch(() => {});
-  };
-  orientationQuery?.addEventListener?.('change', onOrientationChange);
+  // Turning the phone sideways used to need the live track reshaped, back when
+  // capture was asked for in the screen's shape. It no longer is - see
+  // captureHeight - so the camera simply carries on sending its own frame and
+  // the tiles re-fit it from the <video> element's `resize` event.
 
   const emitStatus = (peerId: string, status: PeerConnectionStatus) => {
     peerStatusHandlers.forEach((h) => h(peerId, status));
@@ -799,7 +800,7 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
     // changes state - that is the difference between one connection to nurse
     // through a blip and two.
     const pc = new RTCPeerConnection({
-      iceServers,
+      iceServers: iceConfig.servers,
       iceCandidatePoolSize: 4,
       bundlePolicy: 'max-bundle',
       rtcpMuxPolicy: 'require',
@@ -846,6 +847,11 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
     };
 
     pc.onicecandidate = ({ candidate }) => {
+      // Whether the relay is actually working, as opposed to merely configured:
+      // a TURN server that is unreachable, or whose credentials are stale,
+      // yields no relay candidate and produces exactly the same symptom as
+      // having no relay at all. See the watchdog's diagnostic.
+      if (candidate?.type === 'relay') relayCandidateSeen = true;
       if (!candidate) {
         // End of gathering - send whatever is left immediately.
         flushOutboundCandidates(entry);
@@ -919,6 +925,43 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
     // The lower userId opens the conversation; the higher one waits for it.
     if (entry.initiator) queueSignalWork(peerId, () => makeOffer(entry));
     return entry;
+  };
+
+  /**
+   * Put newly arrived ICE servers on the connections that were built without
+   * them.
+   *
+   * Joining before the endpoint answers is entirely normal - it is one fetch
+   * against a permission prompt - and those connections would otherwise spend
+   * the whole call with STUN only, which for a phone on mobile data means never
+   * connecting. setConfiguration swaps the servers in place; the gathering that
+   * has already happened is not redone by itself, so the initiator restarts ICE
+   * to gather again through the relay. The responder leaves it alone: the
+   * restart is one side's job, and its own offer would collide.
+   */
+  const adoptIceConfig = () => {
+    if (peers.size === 0) return;
+    peers.forEach((entry) => {
+      try {
+        entry.pc.setConfiguration({
+          iceServers: iceConfig.servers,
+          iceCandidatePoolSize: 4,
+          bundlePolicy: 'max-bundle',
+          rtcpMuxPolicy: 'require',
+        });
+      } catch (err) {
+        console.warn('[SyncFlix] Could not apply ICE servers to a live connection:', err);
+        return;
+      }
+      if (entry.pc.connectionState === 'connected') return;
+      if (!entry.initiator) return;
+      try {
+        entry.pc.restartIce(); // fires onnegotiationneeded → fresh offer
+        entry.lastProgressAt = Date.now();
+      } catch {
+        // Nothing to do: the watchdog will come round to this connection.
+      }
+    });
   };
 
   /** Give up on a wedged connection and build a fresh one on both sides. */
@@ -1105,6 +1148,25 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
       }
 
       const stalledFor = now - entry.lastProgressAt;
+
+      // A connection that has been trying this long, with no relay candidate to
+      // try it through, is not going to come good on its own: the two devices
+      // are on networks with no direct path between them, which is the ordinary
+      // case for a phone on mobile data. Said once, plainly, because the tile
+      // gives no hint of it and the alternative is reading a WebRTC dump.
+      if (!relayDiagnosticLogged && !relayCandidateSeen && stalledFor > RELAY_DIAGNOSTIC_AFTER_MS) {
+        relayDiagnosticLogged = true;
+        console.warn(
+          '[SyncFlix] A call has been connecting for ' +
+            `${Math.round(stalledFor / 1000)}s with no relay candidate. ` +
+            (iceConfig.relay
+              ? 'A TURN relay is configured but unreachable - check the credentials at /api/ice.'
+              : 'No TURN relay is configured, so two devices on different networks ' +
+                '(a phone on mobile data and a computer, say) cannot connect. ' +
+                'See website/README.md → Environment.')
+        );
+      }
+
       // The responder waits longer before acting so the two sides don't both
       // tear the connection down and chase each other's rebuilds.
       const patience = entry.initiator ? 1 : RESPONDER_PATIENCE;
@@ -1369,14 +1431,22 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
     );
   };
 
-  const join = async () => {
+  const join = async (prefs?: JoinPreferences) => {
     if (inCall) return;
+    const wantCamera = prefs?.camera ?? true;
+    const wantMic = prefs?.mic ?? true;
     // +1 for the joiner themself: joining as e.g. the 6th participant defaults
     // to audio-only so a rare big group call doesn't choke everyone's upload.
-    const wantVideo = currentPeerIds.size + 1 <= VIDEO_PARTICIPANT_THRESHOLD;
+    const wantVideo = wantCamera && currentPeerIds.size + 1 <= VIDEO_PARTICIPANT_THRESHOLD;
 
     const blocked = mediaUnavailableReason();
-    if (blocked) {
+    if (!wantVideo && !wantMic) {
+      // Resuming a call that was already both muted and camera-off. There is
+      // nothing to capture, so nothing is opened - no device is touched, no
+      // permission prompt appears, and hasMediaPermission stays unanswered so
+      // either button can still go and get one later.
+      localStream = new MediaStream();
+    } else if (blocked) {
       // Nothing to ask for - getUserMedia doesn't exist here. Join receive-only
       // so the room is still usable, and let the UI explain the real reason.
       localStream = new MediaStream();
@@ -1394,7 +1464,7 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
       // and the whole window disappears: the nominated endpoint is simply never
       // opened. On a first-ever visit the list is blank, this resolves to null,
       // and pinDedicatedMic covers it afterwards exactly as before.
-      micDeviceId = await preferredMicDeviceId();
+      micDeviceId = wantMic ? await preferredMicDeviceId() : null;
 
       // Each fallback drops one requirement, most valuable last: the camera
       // first, since a call without video is still a call; then the pinned
@@ -1402,11 +1472,17 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
       // unplugged between enumerating and capturing fails the request outright
       // - but only *after* the camera has been ruled out, or a denied camera
       // would send us back to the endpoint we just went to trouble to avoid.
-      const attempts: { video: boolean; pinned: boolean }[] = [
-        { video: wantVideo, pinned: true },
-        { video: false, pinned: true },
-        { video: false, pinned: false },
-      ];
+      const attempts: { video: boolean; pinned: boolean }[] = wantMic
+        ? [
+            { video: wantVideo, pinned: true },
+            { video: false, pinned: true },
+            { video: false, pinned: false },
+          ]
+        : // Camera only, so there is no endpoint to pin and no fallback worth
+          // making: a request for video alone either works or leaves us
+          // receive-only, and dropping to `{ video: false }` would capture
+          // nothing at all.
+          [{ video: true, pinned: true }];
       let failure: unknown = null;
       for (const attempt of attempts) {
         if (!attempt.pinned) {
@@ -1416,7 +1492,7 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
         try {
           localStream = await navigator.mediaDevices.getUserMedia({
             video: attempt.video ? cameraConstraints() : false,
-            audio: audioConstraints(),
+            audio: wantMic ? audioConstraints() : false,
           });
           hasMediaPermission = true;
           mediaError = null;
@@ -1432,13 +1508,29 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
         // hear everyone else is far better than being locked out of the call.
         console.warn('[SyncFlix] Camera/mic unavailable, joining receive-only:', failure);
         localStream = new MediaStream();
-        hasMediaPermission = false;
         micDeviceId = null;
-        mediaError =
-          failure instanceof DOMException && failure.name === 'NotFoundError'
-            ? 'unavailable'
-            : 'denied';
+        // Only a request that included the microphone can answer the question
+        // the mute button asks. A camera-only attempt failing says nothing
+        // about the mic, and recording it as a refusal would leave someone
+        // resuming a muted call unable to ever unmute.
+        if (wantMic) {
+          hasMediaPermission = false;
+          mediaError =
+            failure instanceof DOMException && failure.name === 'NotFoundError'
+              ? 'unavailable'
+              : 'denied';
+        }
       }
+    }
+
+    // Nothing is built until the servers are in hand, or the bound expires.
+    // Ordinarily this waits for nothing at all: the fetch was started when the
+    // manager was created and has had the whole of getUserMedia to finish in.
+    if (!iceConfigLoaded) {
+      await Promise.race([
+        iceReady,
+        new Promise((resolve) => setTimeout(resolve, ICE_CONFIG_WAIT_MS)),
+      ]);
     }
 
     inCall = true;
@@ -1454,7 +1546,9 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
     // whether the browser honoured the constraints at all.
     const opening = localStream.getAudioTracks()[0];
     if (opening) reportMicSettings(opening, `${opening.label} (join)`);
-    if (!wantVideo && currentPeerIds.size > 0) {
+    // Only when the safeguard is what turned it off. Someone who asked to
+    // arrive camera-off already knows why their camera is off.
+    if (wantCamera && !wantVideo && currentPeerIds.size > 0) {
       bandwidthSafeguardHandlers.forEach((h) => h());
     }
     emitLocalState();
@@ -1545,16 +1639,20 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
     document.addEventListener('visibilitychange', onVisibilityChange);
   }
 
-  const leave = () => {
+  const leave = (opts?: { silent?: boolean }) => {
     if (!inCall) return;
     stopScreenShare();
     stopWatchdog();
-    sendSignal('*', 'bye', null);
+    if (!opts?.silent) sendSignal('*', 'bye', null);
     Array.from(peers.keys()).forEach((id) => closePeer(id));
     signalQueues.clear();
     generations.clear();
     helloPeers.clear();
     prejoinBuffer = [];
+    // Per call: the next one may be on a different network entirely, and its
+    // diagnostic is its own.
+    relayCandidateSeen = false;
+    relayDiagnosticLogged = false;
     localStream?.getTracks().forEach((track) => track.stop());
     localStream = null;
     inCall = false;
@@ -1566,7 +1664,7 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
     // device that has since been unplugged fails the whole capture.
     micDeviceId = null;
     videoDeviceId = null;
-    emitLocalState();
+    emitLocalState({ publish: !opts?.silent });
   };
 
   /**
@@ -1892,8 +1990,8 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
       bandwidthSafeguardHandlers.add(handler);
       return () => bandwidthSafeguardHandlers.delete(handler);
     },
-    destroy: () => {
-      leave();
+    destroy: (opts) => {
+      leave(opts);
       stopWatchdog();
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', onVisibilityChange);
@@ -1901,7 +1999,6 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
       if (typeof navigator !== 'undefined') {
         navigator.mediaDevices?.removeEventListener?.('devicechange', onDeviceChange);
       }
-      orientationQuery?.removeEventListener?.('change', onOrientationChange);
       remoteStreamHandlers.clear();
       peerStatusHandlers.clear();
       localStateHandlers.clear();

@@ -11,7 +11,7 @@
  * to spend a button on lives in a sheet.
  */
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   Mic,
   MicOff,
@@ -27,14 +27,24 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { useRoom } from '@/context/RoomContext';
+import { useElementSize } from '@/hooks/useElementSize';
+import { useIdleChrome } from '@/hooks/useIdleChrome';
 import { usePiP } from './VideoCallPiP';
 import CallStage from './CallStage';
 import { HangUpIcon, ReactionBar, SCREEN_SHARE_BLOCKED_TEXT } from './VideoCallTiles';
 
 /** How long the controls stay up after you last touched anything. */
 const CHROME_IDLE_MS = 5000;
-/** Height the bottom bar claims, so nothing on the stage rests underneath it. */
-const BOTTOM_BAR = 88;
+/**
+ * What the bottom bar claims before it has been measured.
+ *
+ * It is measured rather than assumed because its real height is not knowable
+ * from here: `env(safe-area-inset-bottom)` adds 34px of home indicator on some
+ * handsets and nothing on others, and a hardcoded number is either wrong on the
+ * notched ones - self-view sitting under the home bar - or wastes a strip of a
+ * screen that hasn't got one.
+ */
+const BOTTOM_BAR_FALLBACK = 88;
 
 /** A round control over the video. `alert` is the muted look: Meet's pale red, on either theme. */
 function StageButton({
@@ -139,9 +149,21 @@ export default function MobileCallStage() {
     setAutoEnabled: setAutoPip,
   } = usePiP();
 
-  const [chromeVisible, setChromeVisible] = useState(true);
   const [reactionsOpen, setReactionsOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+
+  // The controls take themselves away after a while - but not while something
+  // they opened is still up. Shared with the desktop theatre, which wants the
+  // same timing and a different gesture; see useIdleChrome.
+  const {
+    visible: chromeVisible,
+    reveal: keepChromeUp,
+    toggle: flipChrome,
+  } = useIdleChrome(CHROME_IDLE_MS, reactionsOpen || menuOpen);
+
+  const barRef = useRef<HTMLDivElement>(null);
+  const bar = useElementSize(barRef);
+  const bottomInset = Math.round(bar.height) || BOTTOM_BAR_FALLBACK;
 
   const remotes = useMemo(
     () => users.filter((u) => u.inCall && u.userId !== currentUser?.userId),
@@ -152,23 +174,15 @@ export default function MobileCallStage() {
   const screenShareBlocked =
     SCREEN_SHARE_BLOCKED_TEXT[videoCallState.screenShareBlocked ?? 'unsupported'];
 
-  // Anything the controls sit on top of gets them out of the way after a while -
-  // but not while a menu they opened is still up.
-  useEffect(() => {
-    if (!chromeVisible || reactionsOpen || menuOpen) return;
-    const timer = window.setTimeout(() => setChromeVisible(false), CHROME_IDLE_MS);
-    return () => window.clearTimeout(timer);
-  }, [chromeVisible, reactionsOpen, menuOpen]);
-
-  // Every interaction with a control counts as "still here"; a tap on the video
-  // itself is the way to bring the controls back, or dismiss them early.
-  const keepChromeUp = useCallback(() => setChromeVisible(true), []);
+  // A tap on the video is the way to bring the controls back, or dismiss them
+  // early - except while the reaction bar is up, where the first tap outside it
+  // is the way to put that away and nothing else.
   const toggleChrome = () => {
     if (reactionsOpen) {
       setReactionsOpen(false);
       return;
     }
-    setChromeVisible((visible) => !visible);
+    flipChrome();
   };
 
   const withChrome = (fn: () => void) => () => {
@@ -180,17 +194,41 @@ export default function MobileCallStage() {
     <div onClick={toggleChrome} className="relative h-full w-full bg-black overflow-hidden">
       <CallStage
         immersive
-        bottomInset={BOTTOM_BAR}
+        bottomInset={bottomInset}
         chromeVisible={chromeVisible}
         showFlipOnSelf
         onInteract={keepChromeUp}
       />
 
-      {/* Bottom bar. Transparent to taps except on the controls themselves, so
-          the video underneath stays tappable. */}
+      {/* Scrims. White controls and white labels over a bright frame are
+          illegible without them, and a gradient is the only way to get that
+          contrast back without dimming the video everyone came to look at.
+          They fade with the chrome they exist to make readable. */}
       <div
-        className={`absolute inset-x-0 bottom-0 z-30 flex flex-col gap-2 px-3 pb-3 pointer-events-none transition-all duration-200 ${
-          chromeVisible ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-3'
+        aria-hidden
+        className={`absolute inset-x-0 top-0 h-28 z-10 pointer-events-none bg-gradient-to-b from-black/50 to-transparent transition-opacity duration-300 ${
+          chromeVisible ? 'opacity-100' : 'opacity-0'
+        }`}
+      />
+      <div
+        aria-hidden
+        className={`absolute inset-x-0 bottom-0 h-40 z-10 pointer-events-none bg-gradient-to-t from-black/60 to-transparent transition-opacity duration-300 ${
+          chromeVisible ? 'opacity-100' : 'opacity-0'
+        }`}
+      />
+
+      {/* Bottom bar. Transparent to taps except on the controls themselves, so
+          the video underneath stays tappable.
+          The home indicator is cleared by adding to the bar's own padding rather
+          than by the pad-b-safe utility, which sets padding-bottom outright and
+          would take the bar's breathing room away with it on a phone that has no
+          indicator to clear. The stage is then told how tall the bar ended up,
+          so the number lives in one place. */}
+      <div
+        ref={barRef}
+        style={{ paddingBottom: 'calc(0.75rem + env(safe-area-inset-bottom))' }}
+        className={`absolute inset-x-0 bottom-0 z-30 flex flex-col gap-2 px-3 pointer-events-none transition-all duration-300 ease-out ${
+          chromeVisible ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-4'
         }`}
       >
         <div
@@ -267,7 +305,8 @@ export default function MobileCallStage() {
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full rounded-t-2xl border-t border-border bg-card p-2 pb-4"
+            style={{ paddingBottom: 'calc(1rem + env(safe-area-inset-bottom))' }}
+            className="w-full rounded-t-2xl border-t border-border bg-card p-2 fade-in-up"
           >
             <div className="mx-auto mb-2 h-1 w-10 rounded-full bg-border" />
             {pinnedUser && (

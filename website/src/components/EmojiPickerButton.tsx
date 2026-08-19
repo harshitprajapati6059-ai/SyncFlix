@@ -4,15 +4,38 @@ import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from
 import { createPortal } from 'react-dom';
 import dynamic from 'next/dynamic';
 import { Smile } from 'lucide-react';
-import type { EmojiClickData } from 'emoji-picker-react';
-import { EmojiStyle, Theme } from 'emoji-picker-react';
+import type { EmojiClickData, EmojiStyle, Theme } from 'emoji-picker-react';
 
 const EmojiPicker = dynamic(() => import('emoji-picker-react'), { ssr: false });
 
+// EmojiStyle and Theme are runtime enums, so importing them for their values -
+// rather than as the types above - is a static dependency on the whole package,
+// and it silently undid the dynamic import right beneath it: the picker was
+// loaded eagerly by every surface holding this button. These are the enums'
+// own string values, cast back to the enum so the props stay typed.
+const APPLE = 'apple' as EmojiStyle;
+const DARK = 'dark' as Theme;
+
 const VIEWPORT_MARGIN = 8;
 const GAP = 8;
+/**
+ * Below this the panel stops being a popover next to a button and becomes a
+ * sheet: it takes the full width it is allowed and as much height as there is
+ * room for. Matches Tailwind's `sm`, which is where the rest of the room UI
+ * switches between its phone and desktop arrangements.
+ */
+const SHEET_BELOW = 640;
+/** Cap for the popover form. On a phone the width available wins instead. */
 const MAX_WIDTH = 320;
 const MAX_HEIGHT = 380;
+/**
+ * A phone has the height to show several rows of emoji, and the old 380 cap
+ * left the grid in a letterbox with everything below the first category behind
+ * a scroll. Bounded as a share of the viewport so the sheet still sits inside
+ * whatever the keyboard leaves behind.
+ */
+const SHEET_HEIGHT_RATIO = 0.62;
+const SHEET_MAX_HEIGHT = 460;
 const MIN_HEIGHT = 160;
 
 type PanelRect = { top: number; left: number; width: number; height: number };
@@ -79,12 +102,23 @@ export default function EmojiPickerButton({
     const viewportWidth = window.visualViewport?.width ?? window.innerWidth;
     const viewportHeight = window.visualViewport?.height ?? window.innerHeight;
 
-    const width = Math.min(MAX_WIDTH, viewportWidth - VIEWPORT_MARGIN * 2);
+    // On a phone the panel spans everything between the margins. Capping it at
+    // 320 there left a column of dead space beside a grid that was already
+    // scrolling, which is the "not stretched" of it: the emoji were cramped
+    // while the screen had room to spare.
+    const asSheet = viewportWidth < SHEET_BELOW;
+    const available = viewportWidth - VIEWPORT_MARGIN * 2;
+    const width = asSheet ? available : Math.min(MAX_WIDTH, available);
 
-    let left = btnRect.right - width;
+    // Right-aligned to the button when it is a popover; hard against the left
+    // margin when it is a full-width sheet, where there is nothing to align to.
+    let left = asSheet ? VIEWPORT_MARGIN : btnRect.right - width;
     left = Math.max(VIEWPORT_MARGIN, Math.min(left, viewportWidth - width - VIEWPORT_MARGIN));
 
-    const desiredHeight = Math.min(MAX_HEIGHT, viewportHeight - VIEWPORT_MARGIN * 2);
+    const heightCap = asSheet
+      ? Math.min(SHEET_MAX_HEIGHT, Math.round(viewportHeight * SHEET_HEIGHT_RATIO))
+      : MAX_HEIGHT;
+    const desiredHeight = Math.min(heightCap, viewportHeight - VIEWPORT_MARGIN * 2);
     const spaceAbove = btnRect.top - GAP - VIEWPORT_MARGIN;
     const spaceBelow = viewportHeight - btnRect.bottom - GAP - VIEWPORT_MARGIN;
 
@@ -186,8 +220,8 @@ export default function EmojiPickerButton({
           >
             <EmojiPicker
               onEmojiClick={handleEmojiClick}
-              emojiStyle={EmojiStyle.APPLE}
-              theme={Theme.DARK}
+              emojiStyle={APPLE}
+              theme={DARK}
               lazyLoadEmojis
               searchDisabled={false}
               skinTonesDisabled

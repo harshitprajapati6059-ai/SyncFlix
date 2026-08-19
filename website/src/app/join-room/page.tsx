@@ -1,6 +1,7 @@
 import React, { Suspense } from 'react';
 import type { Metadata } from 'next';
 import JoinRoomContent from './components/JoinRoomContent';
+import JoinRoomLoading from './loading';
 
 export const metadata: Metadata = {
   title: 'Join a Room',
@@ -10,12 +11,10 @@ export const metadata: Metadata = {
 export default function JoinRoomPage() {
   // The form reads ?code= from an invite link via useSearchParams, which has to
   // sit under a Suspense boundary or the page can't be statically rendered.
+  // Same skeleton the route's loading.tsx shows, so the hand-off from "route
+  // arriving" to "form hydrating" is invisible instead of a flash of empty page.
   return (
-    <Suspense
-      fallback={
-        <div className="min-h-screen supports-[min-height:100dvh]:min-h-dvh bg-background" />
-      }
-    >
+    <Suspense fallback={<JoinRoomLoading />}>
       <JoinRoomContent />
     </Suspense>
   );

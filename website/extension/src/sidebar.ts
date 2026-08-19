@@ -13,6 +13,11 @@
  * a containing block for fixed descendants, and the whole page - player
  * included - then respects the narrower box.
  *
+ * That transform is skipped where an adapter asks for it to be - see
+ * avoidRootTransform. It is not free: a transformed page is a composited page,
+ * and Chrome will not put hardware-protected video through a composited layer,
+ * so on a DRM platform it buys a fitted layout at the price of a black picture.
+ *
  * ─── Why the panel is in the top layer ──────────────────────────────────────
  * That same transform, plus the `overflow-x: hidden` that keeps 100vw elements
  * from bleeding out, would capture and clip anything we put inside the page.
@@ -26,7 +31,7 @@
 import { netflixAdapter } from './adapters/netflix';
 import { primeVideoAdapter } from './adapters/primevideo';
 import { youtubeAdapter } from './adapters/youtube';
-import { SIDEBAR_PORT, type PortMessage, type RoomInfo } from './messages';
+import { SIDEBAR_PORT, type CallHandoff, type PortMessage, type RoomInfo } from './messages';
 
 /**
  * Same list the sync engine uses, consulted here only for `dockedCss` - how
@@ -51,6 +56,15 @@ type Mode = 'hidden' | 'docked' | 'collapsed';
 let mode: Mode = 'hidden';
 let roomInfo: RoomInfo | null = null;
 let width = DEFAULT_WIDTH;
+/**
+ * A call to resume, for the next frame we build and that frame only.
+ *
+ * Consumed by companionUrl() and dropped there. It belongs to the request that
+ * carried it: a page navigation re-docks from the stored room alone, and
+ * reopening a camera then - a different episode, possibly hours later - is
+ * exactly what nobody asked for.
+ */
+let pendingCall: CallHandoff | null = null;
 
 // ─── Port to the service worker ──────────────────────────────────────────────
 
@@ -74,6 +88,7 @@ function connect(): void {
       else render();
     } else if (msg.type === 'OPEN_SIDEBAR') {
       if (msg.payload) roomInfo = msg.payload;
+      pendingCall = msg.call ?? null;
       dock(false);
     } else if (msg.type === 'CLOSE_SIDEBAR') {
       undock();
@@ -93,15 +108,22 @@ let shrinkStyle: HTMLStyleElement | null = null;
 function installShrinkStyle(): void {
   if (shrinkStyle?.isConnected) return;
   shrinkStyle = document.createElement('style');
+  // Left off where the platform can't afford it - see avoidRootTransform. The
+  // narrowing above is the part that always applies; the transform only ever
+  // existed to catch fixed-position players.
+  const rootTransform = adapter?.avoidRootTransform
+    ? ''
+    : `
+      /* Containing block for the page's fixed-position player. See header. */
+      transform: translateX(0) !important;
+      transform-origin: 0 0 !important;`;
+
   shrinkStyle.textContent = `
     html.${DOCKED_CLASS} {
       width: calc(100% - var(${WIDTH_VAR}, ${DEFAULT_WIDTH}px)) !important;
       max-width: calc(100% - var(${WIDTH_VAR}, ${DEFAULT_WIDTH}px)) !important;
       min-width: 0 !important;
-      overflow-x: hidden !important;
-      /* Containing block for the page's fixed-position player. See header. */
-      transform: translateX(0) !important;
-      transform-origin: 0 0 !important;
+      overflow-x: hidden !important;${rootTransform}
     }
     html.${DOCKED_CLASS} body {
       max-width: 100% !important;
@@ -141,6 +163,7 @@ function applyShrink(on: boolean): void {
   // pure CSS, and the difference between a fitted and a cropped picture where
   // it isn't.
   requestAnimationFrame(() => window.dispatchEvent(new Event('resize')));
+  fitFullscreenElement();
 }
 
 /** Keeps the panel and the page's missing slice the same size, mid-drag. */
@@ -149,6 +172,7 @@ function setWidth(next: number): void {
   width = Math.round(Math.max(MIN_WIDTH, Math.min(ceiling, next)));
   document.documentElement.style.setProperty(WIDTH_VAR, `${width}px`);
   if (panel) panel.style.width = `${width}px`;
+  fitFullscreenElement();
 }
 
 // ─── The panel ───────────────────────────────────────────────────────────────
@@ -158,6 +182,24 @@ let shadow: ShadowRoot | null = null;
 let panel: HTMLElement | null = null;
 let pill: HTMLButtonElement | null = null;
 let frame: HTMLIFrameElement | null = null;
+let notice: HTMLElement | null = null;
+
+/**
+ * How long the room has to appear in the frame before we call it a failure.
+ *
+ * An iframe gives us nothing to listen to here: `onload` fires for Chrome's own
+ * error page just as happily as for a room, and `onerror` never fires for a
+ * navigation that was refused. The only honest signal is the room itself saying
+ * it is running - see SIDEBAR_READY - so this is how long we wait for it.
+ * Generous, because a cold Next.js dev build genuinely can take several
+ * seconds, and the cost of waiting too long is only a blank panel a moment
+ * longer than necessary.
+ */
+const FRAME_READY_TIMEOUT_MS = 12000;
+
+let frameReady = false;
+let frameFailed = false;
+let readyTimer: number | null = null;
 
 /** True where the top layer is available; below that we fall back to z-index. */
 const popoverSupported =
@@ -215,6 +257,51 @@ const HOST_STYLE = `
     color-scheme: dark;
   }
   .dragging .frame { pointer-events: none; }
+
+  /* Shown in place of the frame when the room never loaded. Same column, so
+     the panel keeps its shape rather than collapsing to nothing. */
+  .notice {
+    flex: 1;
+    display: none;
+    flex-direction: column;
+    gap: 10px;
+    padding: 18px 16px;
+    overflow-y: auto;
+    font-size: 12.5px;
+    line-height: 1.5;
+    color: #b6b6c0;
+  }
+  .notice.show { display: flex; }
+  .notice h2 {
+    margin: 0;
+    font-size: 13.5px;
+    font-weight: 700;
+    color: #e7e7ec;
+  }
+  .notice p { margin: 0; }
+  .notice code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+    color: #e7e7ec;
+    word-break: break-all;
+  }
+  .notice .row { display: flex; gap: 8px; margin-top: 2px; }
+  .notice button {
+    all: unset;
+    padding: 7px 12px;
+    border-radius: 8px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    font-size: 12px;
+    font-weight: 600;
+    color: #e7e7ec;
+    cursor: pointer;
+  }
+  .notice button:hover { border-color: rgba(110, 231, 183, 0.5); }
+  .notice button.primary {
+    background: #6ee7b7;
+    border-color: #6ee7b7;
+    color: #06281c;
+  }
 
   .pill {
     position: absolute;
@@ -280,7 +367,10 @@ function ensureHost(): void {
   grip.title = 'Drag to resize';
   attachResize(grip);
 
-  panel.append(grip);
+  notice = document.createElement('div');
+  notice.className = 'notice';
+
+  panel.append(grip, notice);
 
   pill = document.createElement('button');
   pill.className = 'pill';
@@ -312,6 +402,47 @@ function restackAboveFullscreen(): void {
   } catch {
     // Nothing to restack.
   }
+}
+
+/**
+ * Keeps a fullscreen element out of the panel's column.
+ *
+ * Going fullscreen takes the player out of the document's box entirely: it
+ * joins the top layer and sizes itself against the screen, so the narrowed
+ * <html> stops meaning anything to it. The picture still looks right - it is
+ * letterboxed by the adapter's `object-fit` - but the player's chrome runs the
+ * full width of the screen, which is why the seek bar and the right-hand
+ * buttons disappear underneath the panel. Hit testing runs that full width too,
+ * so the player is also what the pointer finds over the panel's column.
+ *
+ * Pinning the element to the width actually left over fixes both: the controls
+ * come back inside the visible slice, and the panel's column belongs to the
+ * panel again. Sized in `vw` rather than `%` deliberately - a percentage would
+ * resolve against the screen and change nothing.
+ */
+let fullscreenTarget: HTMLElement | null = null;
+
+function fitFullscreenElement(): void {
+  const next = (document.fullscreenElement as HTMLElement | null) ?? null;
+
+  if (fullscreenTarget && fullscreenTarget !== next) {
+    for (const prop of ['width', 'max-width', 'left', 'right']) {
+      fullscreenTarget.style.removeProperty(prop);
+    }
+    fullscreenTarget = null;
+  }
+
+  // Nothing fullscreen, nothing docked to make room for, or it is our own
+  // frame that went fullscreen - in which case it is entitled to the screen.
+  // (document.fullscreenElement reports the shadow host, so this catches it.)
+  if (!next || mode !== 'docked' || next === host) return;
+
+  const fitted = `calc(100vw - ${width}px)`;
+  next.style.setProperty('width', fitted, 'important');
+  next.style.setProperty('max-width', fitted, 'important');
+  next.style.setProperty('left', '0', 'important');
+  next.style.setProperty('right', 'auto', 'important');
+  fullscreenTarget = next;
 }
 
 function attachResize(grip: HTMLElement): void {
@@ -363,6 +494,11 @@ function companionUrl(): string | null {
   base.searchParams.set('uid', roomInfo.userId);
   base.searchParams.set('name', roomInfo.username);
   base.searchParams.set('role', roomInfo.role);
+  if (pendingCall) {
+    base.searchParams.set('call', '1');
+    base.searchParams.set('cam', pendingCall.camera ? '1' : '0');
+    base.searchParams.set('mic', pendingCall.mic ? '1' : '0');
+  }
   return base.toString();
 }
 
@@ -377,6 +513,7 @@ function ensureFrame(): boolean {
   if (frame?.isConnected && frame.dataset.url === url) return true;
 
   frame?.remove();
+  armReadyWatch();
   frame = document.createElement('iframe');
   frame.className = 'frame';
   frame.dataset.url = url;
@@ -397,6 +534,88 @@ function ensureFrame(): boolean {
   return true;
 }
 
+/**
+ * A hostname the browser treats as local, which is the one thing a streaming
+ * site is flatly not allowed to reach.
+ *
+ * Chrome's Local Network Access gate refuses any request from a public page to
+ * a local address, and a frame is refused with it - so a room served from a dev
+ * server is unreachable from netflix.com no matter what the extension does. It
+ * is worth naming, because the alternative is a blank panel that looks like the
+ * call is broken when the room is simply somewhere the page cannot go.
+ */
+function isLocalHostname(hostname: string): boolean {
+  if (hostname === 'localhost' || hostname.endsWith('.localhost')) return true;
+  if (hostname === '::1' || hostname === '[::1]') return true;
+  if (hostname.endsWith('.local')) return true;
+  const v4 = hostname.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!v4) return false;
+  const [a, b] = [Number(v4[1]), Number(v4[2])];
+  return a === 127 || a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31);
+}
+
+/** Stop waiting on a frame - it arrived, or it never will. */
+function clearReadyWatch(): void {
+  if (readyTimer === null) return;
+  window.clearTimeout(readyTimer);
+  readyTimer = null;
+}
+
+/** Start the clock on a frame we have just pointed at the room. */
+function armReadyWatch(): void {
+  clearReadyWatch();
+  frameReady = false;
+  frameFailed = false;
+  readyTimer = window.setTimeout(() => {
+    readyTimer = null;
+    if (frameReady) return;
+    frameFailed = true;
+    render();
+  }, FRAME_READY_TIMEOUT_MS);
+}
+
+/**
+ * What the panel says when the room never came up.
+ *
+ * Chrome renders a refused frame as a bare grey box with a broken-page glyph,
+ * which reads as "the call is broken" rather than "this page was not allowed to
+ * load". Since the most common cause is knowable from the URL alone, say which
+ * one it is rather than leaving someone to guess.
+ */
+function renderNotice(): void {
+  if (!notice) return;
+  const origin = roomInfo?.origin ?? '';
+  let url: URL | null = null;
+  try {
+    url = new URL(origin);
+  } catch {
+    url = null;
+  }
+  const shown = `<code>${escapeHtml(origin)}</code>`;
+  let cause: string;
+  if (url && isLocalHostname(url.hostname)) {
+    cause = `This page can't reach ${shown}. Chrome refuses any request from a site like this one to a local address, and the panel is such a request. Serve the room from a public https address - a dev tunnel is enough - and dock it again.`;
+  } else if (url?.protocol === 'http:' && location.protocol === 'https:') {
+    cause = `This page can't load ${shown}. A secure page is not allowed to embed one served over plain http. Serve the room over https and dock it again.`;
+  } else {
+    cause = `The room at ${shown} didn't load here. It may be down, or refusing to be framed by this site. Your room tab still works.`;
+  }
+
+  notice.innerHTML = `
+    <h2>The room panel couldn't load</h2>
+    <p>${cause}</p>
+    <div class="row">
+      <button type="button" class="primary" data-act="retry">Try again</button>
+      <button type="button" data-act="close">Close panel</button>
+    </div>
+  `;
+  notice.querySelector('[data-act="retry"]')?.addEventListener('click', () => dock(true));
+  notice.querySelector('[data-act="close"]')?.addEventListener('click', () => {
+    undock();
+    port?.postMessage({ type: 'CLOSE_SIDEBAR' } satisfies PortMessage);
+  });
+}
+
 // ─── Modes ───────────────────────────────────────────────────────────────────
 
 function dock(remount: boolean): void {
@@ -406,7 +625,11 @@ function dock(remount: boolean): void {
     frame?.remove();
     frame = null;
   }
-  if (!ensureFrame()) {
+  const built = ensureFrame();
+  // Spent either way: a resume that couldn't be delivered now is stale by the
+  // time anything else docks, and must not be left lying around to fire then.
+  pendingCall = null;
+  if (!built) {
     render(); // still worth leaving the launcher up rather than nothing at all
     return;
   }
@@ -434,6 +657,9 @@ function expand(): void {
 function undock(): void {
   mode = 'hidden';
   applyShrink(false);
+  clearReadyWatch();
+  frameReady = false;
+  frameFailed = false;
   frame?.remove();
   frame = null;
   render();
@@ -456,6 +682,7 @@ function render(): void {
       panel = null;
       pill = null;
       frame = null;
+      notice = null;
     }
     return;
   }
@@ -466,6 +693,15 @@ function render(): void {
   panel.classList.toggle('open', mode === 'docked');
   panel.classList.toggle('away', mode !== 'docked');
   panel.style.width = `${width}px`;
+
+  // A frame that never loaded is left in place but hidden: Chrome's own error
+  // page is no use to anyone, and keeping the element means "Try again" is a
+  // reload rather than a rebuild.
+  if (frame) frame.style.display = frameFailed ? 'none' : '';
+  if (notice) {
+    notice.classList.toggle('show', frameFailed);
+    if (frameFailed) renderNotice();
+  }
 
   const showPill = mode !== 'docked' && roomInfo !== null;
   pill.classList.toggle('show', showPill);
@@ -488,14 +724,23 @@ function escapeHtml(value: string): string {
 
 interface CompanionMessage {
   source?: string;
-  type?: 'SIDEBAR_COLLAPSE' | 'SIDEBAR_CLOSE';
+  type?: 'SIDEBAR_COLLAPSE' | 'SIDEBAR_CLOSE' | 'SIDEBAR_READY';
 }
 
 window.addEventListener('message', (event: MessageEvent) => {
   if (!roomInfo || event.origin !== new URL(roomInfo.origin).origin) return;
   const data = event.data as CompanionMessage | undefined;
   if (data?.source !== 'syncflix-companion') return;
-  if (data.type === 'SIDEBAR_COLLAPSE') collapse();
+  if (data.type === 'SIDEBAR_READY') {
+    // The room is running in there. Nothing to warn about, and nothing left to
+    // wait for.
+    frameReady = true;
+    clearReadyWatch();
+    if (frameFailed) {
+      frameFailed = false;
+      render();
+    }
+  } else if (data.type === 'SIDEBAR_COLLAPSE') collapse();
   else if (data.type === 'SIDEBAR_CLOSE') {
     undock();
     // The worker is told as well, because closing the panel is what turns watch
@@ -507,9 +752,14 @@ window.addEventListener('message', (event: MessageEvent) => {
   }
 });
 
-// A fullscreen video enters the top layer after us and would cover the panel.
-document.addEventListener('fullscreenchange', restackAboveFullscreen);
-document.addEventListener('webkitfullscreenchange', restackAboveFullscreen);
+// A fullscreen video enters the top layer after us and would cover the panel -
+// and, until it is pinned back, spreads its controls across the panel's column.
+function onFullscreenChange(): void {
+  restackAboveFullscreen();
+  fitFullscreenElement();
+}
+document.addEventListener('fullscreenchange', onFullscreenChange);
+document.addEventListener('webkitfullscreenchange', onFullscreenChange);
 
 // Re-clamp when the window changes size, so the panel can't end up wider than
 // the ceiling a now-narrower window allows.

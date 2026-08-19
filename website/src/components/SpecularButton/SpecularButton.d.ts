@@ -24,6 +24,8 @@ export interface SpecularButtonProps {
   type?: 'button' | 'submit' | 'reset';
   /** Renders as a link: Next.js <Link> for in-app routes, plain <a> when `download` is set. */
   href?: string;
+  /** Link mode only. Defaults to `true` - fetch the whole destination route ahead of the click. */
+  prefetch?: boolean;
   download?: boolean | string;
 }
 

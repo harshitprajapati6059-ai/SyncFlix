@@ -41,6 +41,22 @@ export interface RoomInfo {
   origin: string;
 }
 
+/**
+ * The call the room tab was on when it asked to dock, so the sidebar can walk
+ * back into it instead of leaving the user to rejoin by hand.
+ *
+ * Deliberately *not* part of RoomInfo, and deliberately never persisted: it
+ * describes one moment, not the room. Kept alongside it, a page navigation on
+ * the streaming site - clicking through to the next episode - would re-dock and
+ * open a camera hours after the call it belonged to had ended.
+ */
+export interface CallHandoff {
+  /** Whether the camera was on. A resumed call must not switch it on for you. */
+  camera: boolean;
+  /** Whether the mic was live. Someone who was muted stays muted. */
+  mic: boolean;
+}
+
 // ─── Sync events ─────────────────────────────────────────────────────────────
 // Subset of the website's SyncEventType that the extension produces/consumes.
 // Payload shapes match website/src/types/room.ts exactly.
@@ -140,7 +156,7 @@ export type PortMessage =
    * will host it. The payload is attached on the way down: the sidebar script
    * has no idea which room it belongs to until it's told.
    */
-  | { type: 'OPEN_SIDEBAR'; payload?: RoomInfo }
+  | { type: 'OPEN_SIDEBAR'; payload?: RoomInfo; call?: CallHandoff }
   | { type: 'CLOSE_SIDEBAR' };
 
 /** Port names, so the service worker knows which kind of tab connected. */

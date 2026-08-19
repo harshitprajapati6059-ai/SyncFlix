@@ -40,7 +40,18 @@ export function toUnified(sequence: string): string {
 }
 
 export function appleEmojiUrl(sequence: string): string {
-  return `${APPLE_CDN}/${toUnified(sequence)}.png`;
+  return appleEmojiUrlFromUnified(toUnified(sequence));
+}
+
+/**
+ * The same artwork, addressed by a unified name that has already been computed.
+ *
+ * AppleEmojiText segments a message into unified names once and caches them, so
+ * it has nothing to convert by the time it needs a URL. Going back through
+ * appleEmojiUrl would mean re-deriving the sequence it started from.
+ */
+export function appleEmojiUrlFromUnified(unified: string): string {
+  return `${APPLE_CDN}/${unified}.png`;
 }
 
 let warmed = false;

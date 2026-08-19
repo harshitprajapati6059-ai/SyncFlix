@@ -16,13 +16,16 @@
  * website/extension/src/sidebar.ts.
  */
 
-import React, { Suspense } from 'react';
+import React, { Suspense, useEffect, useMemo } from 'react';
 import { useSearchParams } from 'next/navigation';
 import { RoomProvider } from '@/context/RoomContext';
 import { useRoom } from '@/context/RoomContext';
 import type { SessionIdentity } from '@/utils/session';
+import type { JoinPreferences } from '@/services/webrtc';
+import { announceSidebarReady } from '@/services/sidebarFrame';
 import CompanionLayout from './CompanionLayout';
 import CallAudio from '@/app/room-page/components/CallAudio';
+import CallHotkeys from '@/app/room-page/components/CallHotkeys';
 import RoomConnecting from '@/app/room-page/components/RoomConnecting';
 
 function CompanionInner() {
@@ -37,6 +40,11 @@ function CompanionInner() {
           never silences the room - same reason the room page mounts it at the
           top rather than inside the call panel. */}
       <CallAudio />
+      {/* And the keyboard, mounted here for exactly the same reason: the call
+          does not stop when you switch to Chat, so Ctrl+D must not either.
+          Without push-to-talk - Space belongs to the player this panel is
+          docked beside, where it is play/pause. See useCallHotkeys. */}
+      <CallHotkeys pushToTalk={false} />
     </>
   );
 }
@@ -47,6 +55,22 @@ function CompanionParams() {
   const userId = searchParams?.get('uid') ?? '';
   const username = searchParams?.get('name') ?? '';
   const role = searchParams?.get('role') === 'host' ? 'host' : 'viewer';
+
+  /**
+   * A call in progress in the tab that sent us here, to walk straight back
+   * into. Absent on every other way of opening the panel - the launcher pill,
+   * a re-dock after a navigation - which arrive without a call to resume.
+   *
+   * Memoised because it is a prop the provider watches: a fresh object on every
+   * render would be a fresh instruction on every render.
+   */
+  const resumeCall: JoinPreferences | null = useMemo(
+    () =>
+      searchParams?.get('call') === '1'
+        ? { camera: searchParams.get('cam') === '1', mic: searchParams.get('mic') === '1' }
+        : null,
+    [searchParams]
+  );
 
   // Missing identity is not something to paper over with a generated one: that
   // is precisely the double-seat this route exists to avoid.
@@ -65,13 +89,26 @@ function CompanionParams() {
   const identity: SessionIdentity = { userId, username: username || 'Guest', role };
 
   return (
-    <RoomProvider roomCode={code} isHost={role === 'host'} identityOverride={identity}>
+    <RoomProvider
+      roomCode={code}
+      isHost={role === 'host'}
+      identityOverride={identity}
+      resumeCall={resumeCall}
+    >
       <CompanionInner />
     </RoomProvider>
   );
 }
 
 export default function CompanionContent() {
+  // Announced from here rather than from inside the provider: the point is that
+  // this document loaded and is running, which is true well before the room
+  // connects - and is still true on the error path above, where there is no
+  // provider at all.
+  useEffect(() => {
+    announceSidebarReady();
+  }, []);
+
   return (
     <Suspense fallback={<RoomConnecting />}>
       <CompanionParams />
