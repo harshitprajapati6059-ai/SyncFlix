@@ -130,6 +130,14 @@ const STALL_TIMEOUT_MS = 12000;
 /** The least time between two presence publishes prompted by returning to the tab. */
 const WAKE_TRACK_COOLDOWN_MS = 60000;
 
+/**
+ * How long mic/camera/screen-share toggles are coalesced before one presence
+ * publish carries them all - see updatePresence. Short enough to feel instant,
+ * long enough to fold a rapid mute/unmute (or a hotkey held down) into a single
+ * re-track instead of a burst of them.
+ */
+const CALL_FLAG_PUBLISH_MS = 350;
+
 /** The volatile call flags a participant publishes about themselves. */
 type CallFlags = Pick<PresenceUser, 'inCall' | 'cameraOn' | 'micOn' | 'screenSharing'>;
 
@@ -244,8 +252,17 @@ export function createRealtimeChannel(roomCode: string, user: ChannelUser): Real
   };
 
   let rev = 0;
+  /** Pending coalesced publish of mic/camera/screen flags - see updatePresence. */
+  let callFlagPublishTimer: ReturnType<typeof setTimeout> | null = null;
   /** Set once this seat has been handed to another document - see releasePresence. */
   let presenceReleased = false;
+  /**
+   * True only on the handover path (releasePresence), as opposed to an ordinary
+   * disconnect which also sets presenceReleased. Tells disconnect() to leave the
+   * shared presence key in place for the successor document rather than
+   * untracking it.
+   */
+  let seatHandedOff = false;
   /**
    * Publish our presence, stamped so receivers can tell it from every stale meta
    * still sitting on our key - including ones written before the last reload.
@@ -641,11 +658,38 @@ export function createRealtimeChannel(roomCode: string, user: ChannelUser): Real
       const changed = Object.entries(state).some(([key, value]) => selfPresence[key] !== value);
       if (!changed) return;
       Object.assign(selfPresence, state);
-      trackSelf();
+
+      // A re-track is a leave+join diff on every other client, and the roster
+      // rebuild around that is delicate - a mistimed one briefly drops the
+      // person from the call roster, which the call manager then reads as a
+      // departure. Mic and camera toggles are frequent and, unlike joining or
+      // leaving the call, nobody is harmed by them landing a fraction of a
+      // second late - so they are coalesced into one publish rather than one
+      // per press. `inCall` still goes out at once: that one is a real
+      // arrival/departure and the grace periods downstream are built around it
+      // being prompt.
+      if ('inCall' in state) {
+        if (callFlagPublishTimer) {
+          clearTimeout(callFlagPublishTimer);
+          callFlagPublishTimer = null;
+        }
+        trackSelf();
+        return;
+      }
+      if (callFlagPublishTimer) return;
+      callFlagPublishTimer = setTimeout(() => {
+        callFlagPublishTimer = null;
+        if (!presenceReleased) trackSelf();
+      }, CALL_FLAG_PUBLISH_MS);
     },
 
     releasePresence() {
       presenceReleased = true;
+      seatHandedOff = true;
+      if (callFlagPublishTimer) {
+        clearTimeout(callFlagPublishTimer);
+        callFlagPublishTimer = null;
+      }
     },
 
     disconnect() {
@@ -655,6 +699,10 @@ export function createRealtimeChannel(roomCode: string, user: ChannelUser): Real
       // either, which is what `stopped` settles for the supervisor.
       presenceReleased = true;
       stopped = true;
+      if (callFlagPublishTimer) {
+        clearTimeout(callFlagPublishTimer);
+        callFlagPublishTimer = null;
+      }
       clearRetry();
       removeWakeListeners();
       watchdog?.stop();
@@ -667,9 +715,18 @@ export function createRealtimeChannel(roomCode: string, user: ChannelUser): Real
       const dying = channel;
       channel = null;
       if (dying) {
-        void dying.untrack().finally(() => {
+        // A handover (releasePresence already called) must not untrack: the
+        // successor document is taking this exact presence key over, and
+        // untracking it here removes it on every other client, which drops the
+        // person from the call until the successor's own track lands - the very
+        // gap reclaimSeat exists to paper over. Just detach the channel.
+        if (seatHandedOff) {
           void supabase.removeChannel(dying);
-        });
+        } else {
+          void dying.untrack().finally(() => {
+            void supabase.removeChannel(dying);
+          });
+        }
       }
       notify?.('disconnected');
     },

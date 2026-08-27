@@ -444,6 +444,14 @@ interface PeerEntry {
   iceRestarted: boolean;
   /** True once we've announced ourselves, so `hello` can't ping-pong forever. */
   greeted: boolean;
+  /**
+   * The far side's call-session id, as carried on their last `hello`. A `hello`
+   * bearing a different id means they have started a fresh call session under
+   * the same userId (the sidebar handover is the usual cause) and this
+   * connection is talking to a session that no longer exists - see the hello
+   * handler.
+   */
+  peerSession: string | null;
 }
 
 /**
@@ -552,6 +560,17 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
   let relayCandidateSeen = false;
   /** So the relay diagnostic below is logged once per call, not every tick. */
   let relayDiagnosticLogged = false;
+
+  /**
+   * A fresh id for each local call session, minted in join() and sent on every
+   * `hello`. It lets the far side tell "you rejoined" (new id, rebuild) apart
+   * from "your greeting crossed mine on the way in" (first id we've seen for
+   * you, just record it) - the distinction the sidebar handover turns on, since
+   * the rejoin happens under an unchanged userId.
+   */
+  let callSession = '';
+  const newCallSession = (): string =>
+    `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 
   let localStream: MediaStream | null = null;
   let screenStream: MediaStream | null = null;
@@ -826,6 +845,7 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
       lastProgressAt: Date.now(),
       iceRestarted: false,
       greeted: false,
+      peerSession: null,
     };
 
     // Both sides build the same m-line layout up front - one audio, one video,
@@ -1053,16 +1073,42 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
     }
 
     if (signal.kind === 'hello') {
-      const known = peers.has(peerId);
       helloPeers.set(peerId, Date.now());
       currentPeerIds.add(peerId);
+      const remoteSession =
+        signal.data && typeof (signal.data as { session?: unknown }).session === 'string'
+          ? (signal.data as { session: string }).session
+          : null;
+      const existing = peers.get(peerId);
+
+      if (
+        existing &&
+        existing.peerSession &&
+        remoteSession &&
+        existing.peerSession !== remoteSession
+      ) {
+        // Same userId, different call session: the far side has torn its call
+        // down and started a new one - almost always the sidebar handover,
+        // where the room moves between the tab and the docked frame under one
+        // identity. Whatever we hold is bound to the session that just ended
+        // and its `bye` may never arrive (a broadcast is best-effort). Rebuild
+        // now instead of leaving the watchdog to notice the dead media in
+        // 15-30s, which is the "everyone had to re-join" delay.
+        rebuildPeer(peerId);
+        const rebuilt = peers.get(peerId);
+        if (rebuilt) rebuilt.peerSession = remoteSession;
+        return;
+      }
+
       const entry = ensurePeer(peerId);
-      // Answer a greeting from someone we hadn't heard of, so they learn about
-      // us too even if presence hasn't propagated. Once is enough - replying to
-      // replies would loop forever.
-      if (!known && !entry.greeted) {
+      // First greeting from this session (a new peer, or our hellos crossing on
+      // the way in): record it and answer once so they learn about us even if
+      // presence hasn't propagated. Replying to replies would loop, so the
+      // reply is gated on not having greeted yet.
+      if (!entry.peerSession && remoteSession) entry.peerSession = remoteSession;
+      if (!entry.greeted) {
         entry.greeted = true;
-        sendSignal(peerId, 'hello', null);
+        sendSignal(peerId, 'hello', { session: callSession });
       }
       return;
     }
@@ -1267,7 +1313,7 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
       const entry = ensurePeer(peerId);
       if (isNew && !entry.greeted) {
         entry.greeted = true;
-        sendSignal(peerId, 'hello', null);
+        sendSignal(peerId, 'hello', { session: callSession });
       }
     });
 
@@ -1562,6 +1608,7 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
     }
 
     inCall = true;
+    callSession = newCallSession();
     cameraOn = localStream.getVideoTracks().length > 0;
     micOn = localStream.getAudioTracks().length > 0;
     // A returning visitor can land straight on the back camera, videoDeviceId
@@ -1583,7 +1630,7 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
 
     // Announce once to the whole room rather than per peer - presence may not
     // have told us about everyone yet, and this is one message either way.
-    sendSignal('*', 'hello', null);
+    sendSignal('*', 'hello', { session: callSession });
     currentPeerIds.forEach((peerId) => {
       const entry = ensurePeer(peerId);
       entry.greeted = true;

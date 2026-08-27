@@ -78,11 +78,16 @@ export default function VideoCallPanel({
   // the video. Which one you get depends on what is pointing at it - a phone
   // toggles its controls with a tap, a desktop reveals them with the mouse -
   // but both are the same stage underneath, and neither is this panel.
+  // The docked sidebar is checked first: its iframe viewport is 300-640px wide,
+  // so isPhoneWidth is always true inside it, and without this the panel would
+  // render the phone stage (safe-area padding, tap-to-toggle chrome, an
+  // unconditional "Switch camera" row) on a desktop. The docked surface is its
+  // own thing, not a narrow phone.
+  if (docked && videoCallState.inCall) return <CompanionCallStage />;
   if (isPhoneWidth && videoCallState.inCall) return <MobileCallStage />;
   if (maximized && videoCallState.inCall && onToggleMaximize) {
     return <TheaterCallStage onExit={onToggleMaximize} />;
   }
-  if (docked && videoCallState.inCall) return <CompanionCallStage />;
 
   return (
     <div className="flex flex-col h-full overflow-hidden">

@@ -107,16 +107,30 @@ export const netflixAdapter: PlatformAdapter = {
   // avoidRootTransform.
   avoidRootTransform: true,
 
-  // The player view is absolutely positioned inside the document, so it
-  // already narrows with it - the widths below are belt and braces. What the
-  // sheet must NOT do is touch the <video>'s left/top: Netflix centres it with
-  // left/top 50% plus a translate(-50%, -50%), and zeroing the offsets leaves
-  // the translate behind, centring the picture on the container's top-left
-  // corner and throwing three quarters of the frame off screen.
+  // Newer Netflix player builds pin the player view to the viewport rather than
+  // to the document, so narrowing <html> no longer narrows it: it keeps its full
+  // width, its right third slides under the panel, and `overflow-x: hidden` on
+  // <html> clips it - the picture reads as "cut off" on the right.
+  //
+  // The fix is to size the player box explicitly to the width the page actually
+  // has left - `calc(100vw - <panel width>)` - and pin it to the left edge. That
+  // holds whether the box is `position: fixed` (calc against the viewport) or
+  // absolute (already inside the narrowed document, where the calc still lands
+  // right). The <video> then fills that box with `object-fit: contain`, so the
+  // frame is letterboxed inside the visible slice with nothing cropped.
+  //
+  // `--syncflix-sidebar-width` is set on <html> by the sidebar host while
+  // docked; the fallback keeps the rule sane for the one frame before it lands.
+  // What the sheet must NOT do is touch the <video>'s own left/top: Netflix
+  // centres it with left/top 50% plus translate(-50%, -50%), and zeroing the
+  // offsets leaves the translate behind, throwing most of the frame off screen.
   dockedCss: `
     .watch-video,
-    .watch-video--player-view {
-      width: 100% !important;
+    .watch-video--player-view,
+    .watch-video--playback-container,
+    .nf-player-container {
+      width: calc(100vw - var(--syncflix-sidebar-width, 380px)) !important;
+      max-width: calc(100vw - var(--syncflix-sidebar-width, 380px)) !important;
       left: 0 !important;
       right: auto !important;
     }
@@ -127,7 +141,7 @@ export const netflixAdapter: PlatformAdapter = {
     }
     /* Subtitles are laid out in pixels against the old width. */
     .player-timedtext {
-      width: 100% !important;
+      width: calc(100vw - var(--syncflix-sidebar-width, 380px)) !important;
       left: 0 !important;
     }
   `,
