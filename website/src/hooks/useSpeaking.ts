@@ -48,13 +48,80 @@ function audioContext(): AudioContext | null {
   return sharedContext;
 }
 
-interface Meter {
-  stream: MediaStream;
+/**
+ * One analyser per stream, for the whole page, however many surfaces are
+ * metering it.
+ *
+ * The call is routinely drawn twice at once - the room's own stage and the
+ * picture-in-picture window, which is a second document running this same hook
+ * over the same streams - and a second createMediaStreamSource() on a remote
+ * WebRTC stream is not free. It re-routes that stream through Web Audio a
+ * second time, and disconnecting either one takes the audio with it, so opening
+ * or closing the floating window could silence somebody for the rest of the
+ * call. Sharing the node and counting references means the graph is built once
+ * and torn down only when the last surface showing that person goes away.
+ */
+interface SharedMeter {
   source: MediaStreamAudioSourceNode;
   analyser: AnalyserNode;
   // Spelled with its buffer type because getByteTimeDomainData insists on a
   // view over a plain ArrayBuffer, and a bare Uint8Array is now typed as a view
   // over anything buffer-like.
+  samples: Uint8Array<ArrayBuffer>;
+  /** How many mounted hooks are reading this analyser. */
+  refs: number;
+}
+
+/** Keyed by MediaStream.id - see SharedMeter. */
+const sharedMeters = new Map<string, SharedMeter>();
+
+function acquireMeter(stream: MediaStream): SharedMeter | null {
+  const existing = sharedMeters.get(stream.id);
+  if (existing) {
+    existing.refs += 1;
+    return existing;
+  }
+  const ctx = audioContext();
+  if (!ctx) return null;
+  try {
+    const source = ctx.createMediaStreamSource(stream);
+    const analyser = ctx.createAnalyser();
+    // Small window: this is a level meter, not a spectrogram, and a short
+    // window is what lets it react within a syllable.
+    analyser.fftSize = 512;
+    analyser.smoothingTimeConstant = 0.6;
+    source.connect(analyser);
+    // Deliberately not connected to the destination - the call's audio is
+    // played by CallAudio's elements, and routing it here as well would
+    // play every voice twice.
+    const meter: SharedMeter = {
+      source,
+      analyser,
+      samples: new Uint8Array(analyser.fftSize),
+      refs: 1,
+    };
+    sharedMeters.set(stream.id, meter);
+    return meter;
+  } catch {
+    // Safari refuses a source node for some remote streams. No ring for that
+    // person, everything else unaffected.
+    return null;
+  }
+}
+
+function releaseMeter(streamId: string) {
+  const meter = sharedMeters.get(streamId);
+  if (!meter) return;
+  meter.refs -= 1;
+  if (meter.refs > 0) return;
+  meter.source.disconnect();
+  sharedMeters.delete(streamId);
+}
+
+/** One hook's handle on a shared analyser. */
+interface Meter {
+  streamId: string;
+  analyser: AnalyserNode;
   samples: Uint8Array<ArrayBuffer>;
   /** When the level last cleared the threshold, for the hold above. */
   lastLoudAt: number;
@@ -88,46 +155,34 @@ export function useSpeaking(
     const live = meters.current;
 
     if (!enabled) {
-      live.forEach((m) => m.source.disconnect());
+      live.forEach((m) => releaseMeter(m.streamId));
       live.clear();
       setSpeaking({});
       return;
     }
 
-    const ctx = audioContext();
-    if (!ctx) return;
+    // Kept here as well as in acquireMeter: a context the browser suspended
+    // while the tab was away has to be woken even when the graph is already
+    // built, or every ring stays dark for the rest of the call.
+    audioContext();
 
     // Drop anyone who left, or whose stream was swapped underneath them.
     live.forEach((meter, id) => {
-      if (streams[id]?.id === meter.stream.id) return;
-      meter.source.disconnect();
+      if (streams[id]?.id === meter.streamId) return;
+      releaseMeter(meter.streamId);
       live.delete(id);
     });
 
     Object.entries(streams).forEach(([id, stream]) => {
       if (!stream || live.has(id) || stream.getAudioTracks().length === 0) return;
-      try {
-        const source = ctx.createMediaStreamSource(stream);
-        const analyser = ctx.createAnalyser();
-        // Small window: this is a level meter, not a spectrogram, and a short
-        // window is what lets it react within a syllable.
-        analyser.fftSize = 512;
-        analyser.smoothingTimeConstant = 0.6;
-        source.connect(analyser);
-        // Deliberately not connected to the destination - the call's audio is
-        // played by CallAudio's elements, and routing it here as well would
-        // play every voice twice.
-        live.set(id, {
-          stream,
-          source,
-          analyser,
-          samples: new Uint8Array(analyser.fftSize),
-          lastLoudAt: 0,
-        });
-      } catch {
-        // Safari refuses a source node for some remote streams. No ring for
-        // that person, everything else unaffected.
-      }
+      const shared = acquireMeter(stream);
+      if (!shared) return;
+      live.set(id, {
+        streamId: stream.id,
+        analyser: shared.analyser,
+        samples: shared.samples,
+        lastLoudAt: 0,
+      });
     });
 
     const timer = window.setInterval(() => {
@@ -163,12 +218,14 @@ export function useSpeaking(
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key, enabled]);
 
-  // Tear the graph down when the component using it goes away - a source node
-  // left connected keeps the stream referenced and the meter running.
+  // Let go of the graph when the component using it goes away - a source node
+  // left connected keeps the stream referenced and the meter running. The node
+  // itself only goes when the last surface metering that stream lets go: while
+  // the call is in picture-in-picture there are two of them.
   useEffect(() => {
     const live = meters.current;
     return () => {
-      live.forEach((m) => m.source.disconnect());
+      live.forEach((m) => releaseMeter(m.streamId));
       live.clear();
     };
   }, []);

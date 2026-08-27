@@ -415,7 +415,12 @@ export interface RoomContextState {
   playbackState: PlaybackState;
   syncState: SyncState;
   extensionState: ExtensionState;
-  connectionStatus: 'connecting' | 'connected' | 'disconnected' | 'error';
+  /**
+   * `connecting` is only ever the first join - it is what the connecting screen
+   * waits on. A connection lost later reports `reconnecting`, which keeps the
+   * room on screen while it comes back. See services/realtimeService.
+   */
+  connectionStatus: 'connecting' | 'connected' | 'reconnecting' | 'disconnected' | 'error';
   events: SyncEvent[];
   chatMessages: ChatMessage[];
   /** The video the host is watching, for the "open the same video" link. */

@@ -45,6 +45,7 @@ import type {
 } from '@/types/room';
 import { extractMentionIds } from '@/utils/mentions';
 import { createRealtimeChannel, type RealtimeChannel } from '@/services/realtimeService';
+import { createBackgroundTicker } from '@/services/backgroundTicker';
 import { createCallManager, type CallManager, type JoinPreferences } from '@/services/webrtc';
 import {
   connectExtensionBridge,
@@ -289,6 +290,27 @@ const CALL_MEDIA_TOAST: Record<CallMediaError, string> = {
   unavailable:
     "No camera or mic was found - you can see and hear everyone, but they can't see or hear you.",
 };
+
+/**
+ * What the call is told when the room's own channel is down.
+ *
+ * A call is *negotiated over* the room channel: the hello, the offers, the
+ * answers and every ICE candidate travel on it as broadcasts. With the channel
+ * broken those messages go nowhere and nothing reports it, so joining used to
+ * open the camera, publish into the void, and leave the joiner alone in a call
+ * of one with a spinner and no reason for it. Both messages below say the same
+ * thing the connection dot in the header does, at the moment it actually costs
+ * someone something.
+ *
+ * Supabase reconnects on its own, so this is a wait rather than a dead end.
+ */
+const ROOM_OFFLINE_JOIN_TOAST =
+  "Can't join the call - the room connection is down. It reconnects on its own; try again in a moment.";
+const ROOM_OFFLINE_IN_CALL_TOAST =
+  'Room connection lost - nobody new can reach your call until it is back.';
+const ROOM_RECOVERED_IN_CALL_TOAST = 'Room connection is back.';
+/** One id for both, so recovery replaces the warning instead of stacking under it. */
+const ROOM_CONNECTION_TOAST_ID = 'room-connection';
 
 /** How long a reaction stays on screen - must match the float-up animation. */
 const REACTION_LIFETIME_MS = 4000;
@@ -592,6 +614,8 @@ export function RoomProvider({
   hostOnlyRef.current = hostOnlyControl;
   const presenceRef = useRef<PresenceUser[]>([]);
   presenceRef.current = presenceUsers;
+  const connectionRef = useRef<RoomContextState['connectionStatus']>('connecting');
+  connectionRef.current = connectionStatus;
   const extensionRef = useRef<ExtensionState>(INITIAL_EXTENSION);
   extensionRef.current = extensionState;
   const inPageRef = useRef<InPagePlayerState>(INITIAL_IN_PAGE);
@@ -1072,6 +1096,37 @@ export function RoomProvider({
     void callManagerRef.current?.join(resumeCall);
   }, [resumeCall, connectionStatus]);
 
+  // ─── The room going quiet underneath a live call ───────────────────────────
+  // Losing the channel mid-call leaves the peers already negotiated alone -
+  // those are direct connections and carry on - but nothing new can be set up
+  // over it, so from that moment anyone arriving is invisible to us and we to
+  // them. Said once while it lasts, and taken back in place when it returns.
+  const warnedRoomOffline = useRef(false);
+  useEffect(() => {
+    if (!videoCallState.inCall) {
+      // Hanging up during the outage: the warning is about a call that is over.
+      if (warnedRoomOffline.current) {
+        warnedRoomOffline.current = false;
+        toast.dismiss(ROOM_CONNECTION_TOAST_ID);
+      }
+      return;
+    }
+    if (connectionStatus !== 'connected') {
+      if (warnedRoomOffline.current) return;
+      warnedRoomOffline.current = true;
+      // Held open rather than timed out: this describes a condition that is
+      // still true, and dismissing itself would say it had passed.
+      toast.error(ROOM_OFFLINE_IN_CALL_TOAST, {
+        id: ROOM_CONNECTION_TOAST_ID,
+        duration: Infinity,
+      });
+      return;
+    }
+    if (!warnedRoomOffline.current) return;
+    warnedRoomOffline.current = false;
+    toast.success(ROOM_RECOVERED_IN_CALL_TOAST, { id: ROOM_CONNECTION_TOAST_ID });
+  }, [videoCallState.inCall, connectionStatus]);
+
   // A pin on someone who has left the call would otherwise hold the whole
   // speaker view open around an empty tile.
   useEffect(() => {
@@ -1185,7 +1240,13 @@ export function RoomProvider({
     // amHost falls back to the URL role hint, which must never be enough to
     // start heartbeating (anyone can paste a &role=host URL).
     if (hostId === null || !amHost || connectionStatus !== 'connected') return;
-    const interval = setInterval(() => {
+    // Deliberately not setInterval: the host is watching in another tab, which
+    // leaves this one hidden, and a hidden page's timers are cut to roughly one
+    // wake-up a minute. The room's position updates - what every viewer's drift
+    // correction is fed by - would go out once a minute instead of every two
+    // seconds, so the room quietly drifted apart for as long as nobody looked
+    // at it. See backgroundTicker.
+    const ticker = createBackgroundTicker(HEARTBEAT_INTERVAL_MS, () => {
       const pb = playbackRef.current;
       // Whichever player owns playback here stamps its video identity onto the
       // heartbeat. The in-page player wins when active: on a phone the extension
@@ -1202,8 +1263,8 @@ export function RoomProvider({
         videoId: source.videoId,
         videoUrl: source.videoUrl,
       });
-    }, HEARTBEAT_INTERVAL_MS);
-    return () => clearInterval(interval);
+    });
+    return () => ticker.stop();
   }, [hostId, amHost, connectionStatus]);
 
   // ─── Local playback ticker ──────────────────────────────────────────────────
@@ -1279,6 +1340,14 @@ export function RoomProvider({
   // ─── Video call plumbing ─────────────────────────────────────────────────────
 
   const joinCall = useCallback((prefs?: JoinPreferences) => {
+    // Refused before a device is touched: signalling rides the room channel, so
+    // with it down the join can only end in an empty call - see
+    // ROOM_OFFLINE_JOIN_TOAST. The panel's button is disabled for the same
+    // reason; this is the guard for anything that doesn't go through it.
+    if (connectionRef.current !== 'connected') {
+      toast.error(ROOM_OFFLINE_JOIN_TOAST, { id: ROOM_CONNECTION_TOAST_ID });
+      return;
+    }
     void callManagerRef.current?.join(prefs);
   }, []);
 

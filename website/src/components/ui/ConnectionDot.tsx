@@ -3,7 +3,7 @@
 import React from 'react';
 
 interface ConnectionDotProps {
-  status: 'connected' | 'connecting' | 'disconnected' | 'error';
+  status: 'connected' | 'connecting' | 'reconnecting' | 'disconnected' | 'error';
   showLabel?: boolean;
   size?: 'sm' | 'md';
 }
@@ -18,6 +18,15 @@ const STATUS_CONFIG = {
   connecting: {
     dot: 'bg-[var(--status-warning)]',
     label: 'Connecting',
+    labelClass: 'text-[var(--status-warning)]',
+    pulse: true,
+  },
+  // Not an error and not a dead end: the room is still ours and is on its way
+  // back, which is worth saying rather than showing the red dot that used to
+  // sit there until somebody reloaded.
+  reconnecting: {
+    dot: 'bg-[var(--status-warning)]',
+    label: 'Reconnecting',
     labelClass: 'text-[var(--status-warning)]',
     pulse: true,
   },

@@ -1,7 +1,7 @@
 'use client';
 
 import React from 'react';
-import { Video, PhoneCall, Maximize2, Minimize2 } from 'lucide-react';
+import { Video, PhoneCall, Maximize2, Minimize2, WifiOff } from 'lucide-react';
 import { useRoom } from '@/context/RoomContext';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
 import type { CallMediaError } from '@/types/room';
@@ -20,6 +20,20 @@ const MEDIA_ERROR_TEXT: Record<CallMediaError, string> = {
     'Camera and mic need a secure connection. Open this room over https (or on localhost) to be seen and heard.',
   unavailable: 'No camera or mic found - you can still see and hear everyone else.',
 };
+
+/**
+ * Why the join button is unavailable while the room channel is down.
+ *
+ * The call is negotiated over that channel - hello, offers, answers, candidates
+ * are all broadcasts on it - so joining without it opens the camera and reaches
+ * nobody. Saying so here, on the control that would do it, is the difference
+ * between a wait and an unexplained call of one. Supabase reconnects by itself,
+ * and the button comes back with it.
+ */
+const ROOM_OFFLINE_TEXT = {
+  error: "Can't reach the room right now, so there's no call to join. Reconnecting...",
+  disconnected: 'Disconnected from the room - the call comes back when the connection does.',
+} as const;
 
 interface VideoCallPanelProps {
   /** True while the call has taken over the whole room area. */
@@ -42,7 +56,7 @@ export default function VideoCallPanel({
   onToggleMaximize,
   docked = false,
 }: VideoCallPanelProps) {
-  const { users, currentUser, videoCallState, joinCall } = useRoom();
+  const { users, currentUser, videoCallState, joinCall, connectionStatus } = useRoom();
   // Matches Tailwind's md breakpoint - below it the video tab *is* the screen,
   // which is a different surface to a 320px rail, not a narrower one.
   const isPhoneWidth = useMediaQuery('(max-width: 767px)');
@@ -52,6 +66,12 @@ export default function VideoCallPanel({
   // Nothing to maximise until you're actually on the call, and the phone layout
   // already gives the video tab the whole screen.
   const canMaximize = Boolean(onToggleMaximize) && videoCallState.inCall;
+  // 'connecting' never reaches here - the room renders its own connecting
+  // screen until the channel is up - so anything that isn't 'connected' is a
+  // channel that was working and has broken.
+  const roomOffline = connectionStatus !== 'connected';
+  const offlineText =
+    connectionStatus === 'disconnected' ? ROOM_OFFLINE_TEXT.disconnected : ROOM_OFFLINE_TEXT.error;
 
   // A surface that has been given over to the call drops the panel chrome
   // entirely: no section header, no scroll container, controls floating over
@@ -111,15 +131,27 @@ export default function VideoCallPanel({
             </p>
             <button
               onClick={() => joinCall()}
+              disabled={roomOffline}
+              title={roomOffline ? offlineText : undefined}
               className="btn-primary inline-flex items-center gap-2 !px-4 !py-2 text-xs"
             >
               <PhoneCall size={13} />
               Join call
             </button>
-            {videoCallState.mediaError && (
-              <p className="text-[10px] text-[var(--status-error)] max-w-[240px]">
-                {MEDIA_ERROR_TEXT[videoCallState.mediaError]}
+            {/* The broken room comes first: it is why the button above is dead,
+                and a stale media warning underneath it would be answering a
+                question nobody is asking yet. */}
+            {roomOffline ? (
+              <p className="flex items-start gap-1.5 text-[10px] text-[var(--status-error)] max-w-[240px]">
+                <WifiOff size={12} className="shrink-0 mt-px" />
+                <span>{offlineText}</span>
               </p>
+            ) : (
+              videoCallState.mediaError && (
+                <p className="text-[10px] text-[var(--status-error)] max-w-[240px]">
+                  {MEDIA_ERROR_TEXT[videoCallState.mediaError]}
+                </p>
+              )
             )}
           </div>
         ) : (

@@ -49,15 +49,6 @@ export default function CompanionLayout() {
     closeSidebar();
   }, [leaveRoom]);
 
-  const dotStatus =
-    connectionStatus === 'connected'
-      ? 'connected'
-      : connectionStatus === 'connecting'
-        ? 'connecting'
-        : connectionStatus === 'error'
-          ? 'error'
-          : 'disconnected';
-
   const peopleCount = users.length;
 
   const tabBadge = (id: Tab) => {
@@ -92,7 +83,7 @@ export default function CompanionLayout() {
         <code className="font-mono text-xs font-semibold tracking-widest bg-muted px-1.5 py-0.5 rounded">
           {room?.code ?? '------'}
         </code>
-        <ConnectionDot status={dotStatus} />
+        <ConnectionDot status={connectionStatus} />
 
         <div className="flex-1" />
 

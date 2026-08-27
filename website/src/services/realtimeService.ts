@@ -8,10 +8,18 @@
  *   - Broadcast → sync events (PLAY / PAUSE / SEEK / POSITION_UPDATE / …) and chat
  *
  * When the last client leaves the channel, the room ceases to exist.
+ *
+ * A room outlives the tab being looked at. People watch in another tab for the
+ * length of an episode, and a room tab that has been hidden for that long is a
+ * hostile place for a connection: the browser throttles its timers to about one
+ * wake-up a minute, may freeze the page outright, and anything in the middle of
+ * the network is free to drop a socket that has gone quiet. So the channel here
+ * is supervised rather than merely opened - see "Staying connected" below.
  */
 
 import type { RealtimeChannel as SupabaseRealtimeChannel } from '@supabase/supabase-js';
 import { createClient } from '@/lib/supabase/client';
+import { createBackgroundTicker, type BackgroundTicker } from '@/services/backgroundTicker';
 import { getRoomJoinedAt, getRoomHostSeq, getRoomHostOnly } from '@/utils/session';
 import type { SyncEventType, PresenceUser, UserRole } from '@/types/room';
 
@@ -21,7 +29,14 @@ export type EventHandler = (
   username: string
 ) => void;
 export type PresenceHandler = (users: PresenceUser[]) => void;
-export type ConnectionStatus = 'connecting' | 'connected' | 'disconnected' | 'error';
+/**
+ * `reconnecting` is distinct from `connecting` on purpose: it means the room is
+ * still ours and is coming back, so the UI stays where it is rather than being
+ * replaced by the first-connect screen. `disconnected` is only ever reached by
+ * leaving deliberately.
+ */
+export type ConnectionStatus =
+  'connecting' | 'connected' | 'reconnecting' | 'disconnected' | 'error';
 export type StatusHandler = (status: ConnectionStatus) => void;
 
 export interface RealtimeChannel {
@@ -97,6 +112,23 @@ interface PresenceState {
  * re-publish it, so a burst of presence syncs can't become a burst of track()s.
  */
 const RECLAIM_COOLDOWN_MS = 2000;
+
+/** Backoff between rejoin attempts, in ms. The last entry repeats forever. */
+const RETRY_DELAYS_MS = [500, 1000, 2000, 5000, 10000];
+
+/** How often the connection is checked for life, foreground or background. */
+const WATCHDOG_INTERVAL_MS = 5000;
+
+/**
+ * How long a connection may look unhealthy before it is rebuilt from scratch.
+ *
+ * Long enough that realtime-js's own rejoin - which is quicker than this in the
+ * ordinary case of a socket that simply blinked - gets first refusal.
+ */
+const STALL_TIMEOUT_MS = 12000;
+
+/** The least time between two presence publishes prompted by returning to the tab. */
+const WAKE_TRACK_COOLDOWN_MS = 60000;
 
 /** The volatile call flags a participant publishes about themselves. */
 type CallFlags = Pick<PresenceUser, 'inCall' | 'cameraOn' | 'micOn' | 'screenSharing'>;
@@ -175,30 +207,41 @@ export function createRealtimeChannel(roomCode: string, user: ChannelUser): Real
   const joinedAt = getRoomJoinedAt(roomCode);
   const topic = `room:${roomCode}`;
 
-  // Supabase reuses channels by topic. If a channel with this topic already
-  // exists (e.g. React StrictMode remounted the effect before the previous
-  // channel finished tearing down), remove it first so we get a pristine
-  // channel. Registering `.on()` handlers on an already-subscribed channel
-  // throws "cannot add callbacks after subscribe()".
-  supabase
-    .getChannels()
-    .filter((c) => c.topic === `realtime:${topic}`)
-    .forEach((c) => {
-      void supabase.removeChannel(c);
-    });
-
-  const channel: SupabaseRealtimeChannel = supabase.channel(topic, {
-    config: {
-      presence: { key: user.userId },
-      broadcast: { self: true }, // echo our own events back so local UI stays consistent
-    },
-  });
-
   const eventHandlers = new Map<SyncEventType, EventHandler[]>();
   const boundEvents = new Set<SyncEventType>();
   let presenceHandler: PresenceHandler | null = null;
   let statusHandler: StatusHandler | null = null;
-  let connected = false;
+
+  // ─── Supervisor state ─────────────────────────────────────────────────────
+  /**
+   * The live Supabase channel, replaced wholesale whenever the connection has
+   * to be rebuilt. Nothing outside this module ever sees the swap: callers hold
+   * the facade returned below, and the handlers they registered are re-bound
+   * onto whichever channel is current.
+   */
+  let channel: SupabaseRealtimeChannel | null = null;
+  /** connect() has been called - the supervisor should be holding a channel. */
+  let started = false;
+  /** disconnect() has been called. Terminal: nothing reconnects after this. */
+  let stopped = false;
+  /** True once we have been in the room, which is what makes a later loss a *re*connect. */
+  let everConnected = false;
+  let status: ConnectionStatus = 'connecting';
+  let attempt = 0;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  /** When the pending retry is due, so the watchdog can fire it on time. */
+  let retryAt = 0;
+  /** When the connection was last provably alive - the clock a stall is measured on. */
+  let lastHealthyAt = 0;
+  /** When coming back to the tab last cost a presence publish - see wake(). */
+  let lastWakeTrackAt = 0;
+  let watchdog: BackgroundTicker | null = null;
+
+  const setStatus = (next: ConnectionStatus) => {
+    if (next === status) return;
+    status = next;
+    statusHandler?.(next);
+  };
 
   let rev = 0;
   /** Set once this seat has been handed to another document - see releasePresence. */
@@ -209,7 +252,7 @@ export function createRealtimeChannel(roomCode: string, user: ChannelUser): Real
    * See currentMeta() for why the wall-clock stamp is what does the work.
    */
   const trackSelf = () => {
-    if (presenceReleased) return;
+    if (presenceReleased || !channel) return;
     selfPresence.rev = ++rev;
     selfPresence.at = Date.now();
     void channel.track(selfPresence);
@@ -268,27 +311,6 @@ export function createRealtimeChannel(roomCode: string, user: ChannelUser): Real
     presenceHandler(users);
   };
 
-  channel.on<PresenceState>('presence', { event: 'join' }, ({ key, newPresences }) => {
-    const arrival = currentMeta(newPresences);
-    if (!arrival) return;
-    const held = roster.get(key);
-    if (!held || newerThan(arrival, held)) roster.set(key, arrival);
-  });
-
-  channel.on<PresenceState>('presence', { event: 'leave' }, ({ key, leftPresences }) => {
-    const held = roster.get(key);
-    if (!held) return;
-    const departed = currentMeta(leftPresences);
-    if (!departed) return;
-    // A leave carrying something older than what we hold is a superseded meta
-    // being cleaned up after a re-track - Phoenix publishes those as a leave and
-    // a join in one diff, joins applied first - so the user is still here. Same
-    // for someone who reloaded: their dead socket's leave can land after their
-    // new one's join, and dropping them on it would empty a seat now occupied.
-    if (newerThan(held, departed)) return;
-    roster.delete(key);
-  });
-
   /** True once the room has listed us at least once, so a later absence is a loss. */
   let seatSeen = false;
   let lastReclaimAt = 0;
@@ -319,20 +341,55 @@ export function createRealtimeChannel(roomCode: string, user: ChannelUser): Real
     trackSelf();
   };
 
-  // Phoenix fires sync once it has applied a full state or a diff, so a single
-  // emit here covers however many joins and leaves that diff carried.
-  channel.on('presence', { event: 'sync' }, () => {
-    reclaimSeat();
-    emitPresence();
-  });
+  /**
+   * Wire the roster listeners onto a freshly built channel.
+   *
+   * Every listener first checks that the channel it belongs to is still the one
+   * we are on. A discarded channel is not silent the moment it is dropped - its
+   * unsubscribe is a round-trip, and anything arriving in the meantime would be
+   * news about a room we have already stopped listening to, landing in a roster
+   * that has just been emptied for the replacement. That is how a ghost user
+   * outlives the person who left.
+   */
+  const bindPresence = (ch: SupabaseRealtimeChannel) => {
+    ch.on<PresenceState>('presence', { event: 'join' }, ({ key, newPresences }) => {
+      if (channel !== ch) return;
+      const arrival = currentMeta(newPresences);
+      if (!arrival) return;
+      const held = roster.get(key);
+      if (!held || newerThan(arrival, held)) roster.set(key, arrival);
+    });
+
+    ch.on<PresenceState>('presence', { event: 'leave' }, ({ key, leftPresences }) => {
+      if (channel !== ch) return;
+      const held = roster.get(key);
+      if (!held) return;
+      const departed = currentMeta(leftPresences);
+      if (!departed) return;
+      // A leave carrying something older than what we hold is a superseded meta
+      // being cleaned up after a re-track - Phoenix publishes those as a leave and
+      // a join in one diff, joins applied first - so the user is still here. Same
+      // for someone who reloaded: their dead socket's leave can land after their
+      // new one's join, and dropping them on it would empty a seat now occupied.
+      if (newerThan(held, departed)) return;
+      roster.delete(key);
+    });
+
+    // Phoenix fires sync once it has applied a full state or a diff, so a single
+    // emit here covers however many joins and leaves that diff carried.
+    ch.on('presence', { event: 'sync' }, () => {
+      if (channel !== ch) return;
+      reclaimSeat();
+      emitPresence();
+    });
+  };
 
   // ─── Broadcast → sync events ──────────────────────────────────────────────
   // Supabase requires one listener per event name; we bind lazily the first
-  // time an event is subscribed to.
-  const bindBroadcast = (event: SyncEventType) => {
-    if (boundEvents.has(event)) return;
-    boundEvents.add(event);
-    channel.on('broadcast', { event }, (message) => {
+  // time an event is subscribed to, and again on every channel built after that.
+  const bindBroadcast = (ch: SupabaseRealtimeChannel, event: SyncEventType) => {
+    ch.on('broadcast', { event }, (message) => {
+      if (channel !== ch) return; // see bindPresence: a discarded channel says nothing
       const envelope = message.payload as BroadcastEnvelope;
       const handlers = eventHandlers.get(event) ?? [];
       handlers.forEach((h) =>
@@ -341,11 +398,212 @@ export function createRealtimeChannel(roomCode: string, user: ChannelUser): Real
     });
   };
 
+  // ─── Staying connected ────────────────────────────────────────────────────
+  const clearRetry = () => {
+    if (retryTimer === null) return;
+    clearTimeout(retryTimer);
+    retryTimer = null;
+  };
+
+  /** Drop the current channel without giving up the room. */
+  const discardChannel = () => {
+    const dying = channel;
+    channel = null;
+    if (!dying) return;
+    void supabase.removeChannel(dying);
+  };
+
+  /**
+   * Build a channel for this room and join it.
+   *
+   * Rebuilding rather than re-subscribing is deliberate. realtime-js drops a
+   * channel that has closed from the socket's channel list, and nothing rejoins
+   * it after that - it is dead for the lifetime of the page, which is why the
+   * room only ever came back with a reload. A channel stuck mid-join is no
+   * better: its join push has been sent and the library will not send it twice.
+   * A brand-new channel has neither problem and costs one join round-trip.
+   */
+  const openChannel = () => {
+    if (stopped) return;
+    clearRetry();
+    discardChannel();
+
+    // Supabase reuses channels by topic. Anything still registered under ours -
+    // a channel from a previous attempt whose removal is still in flight, or one
+    // left behind by a StrictMode remount - has to go first, or the handlers
+    // below land on an already-subscribed channel and it throws "cannot add
+    // callbacks after subscribe()".
+    supabase
+      .getChannels()
+      .filter((c) => c.topic === `realtime:${topic}`)
+      .forEach((c) => {
+        void supabase.removeChannel(c);
+      });
+
+    // A rebuilt channel starts from an empty roster: presence arrives again as
+    // a full state, and anything held over from the dead one is a guess about a
+    // room we were not listening to.
+    roster.clear();
+    seatSeen = false;
+
+    // The socket is shared by every channel on the client, and a channel cannot
+    // join over a dead one. realtime-js brings it back on its own schedule;
+    // this is what makes that happen now rather than eventually.
+    if (!supabase.realtime.isConnected()) supabase.realtime.connect();
+
+    const ch = supabase.channel(topic, {
+      config: {
+        presence: { key: user.userId },
+        broadcast: { self: true }, // echo our own events back so local UI stays consistent
+      },
+    });
+    channel = ch;
+    lastHealthyAt = Date.now();
+
+    bindPresence(ch);
+    boundEvents.forEach((event) => bindBroadcast(ch, event));
+
+    ch.subscribe((state) => {
+      // A callback from a channel we have already thrown away says nothing
+      // about the one we are on now.
+      if (stopped || channel !== ch) return;
+      if (state === 'SUBSCRIBED') {
+        attempt = 0;
+        everConnected = true;
+        lastHealthyAt = Date.now();
+        trackSelf();
+        setStatus('connected');
+      } else if (state === 'CHANNEL_ERROR' || state === 'TIMED_OUT' || state === 'CLOSED') {
+        scheduleReopen();
+      }
+    });
+  };
+
+  /** Try again later, backing off, for as long as it takes. */
+  const scheduleReopen = () => {
+    if (stopped || retryTimer !== null) return;
+    setStatus(everConnected ? 'reconnecting' : 'connecting');
+    const delay = RETRY_DELAYS_MS[Math.min(attempt, RETRY_DELAYS_MS.length - 1)];
+    attempt += 1;
+    retryAt = Date.now() + delay;
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      openChannel();
+    }, delay);
+  };
+
+  /** Rejoin right now, from the top of the backoff. */
+  const reopenNow = () => {
+    if (stopped) return;
+    attempt = 0;
+    setStatus(everConnected ? 'reconnecting' : 'connecting');
+    openChannel();
+  };
+
+  const isHealthy = () => supabase.realtime.isConnected() && channel?.state === 'joined';
+
+  /**
+   * The periodic health check.
+   *
+   * Status callbacks alone cannot notice a connection that died in a background
+   * tab. A socket can be gone with the channel still believing it is joined,
+   * and a join push can be left in flight with nothing ever answering it. Both
+   * present as silence, which is indistinguishable from an idle room until
+   * something asks - so this asks, on a timer a hidden tab cannot throttle
+   * away. See backgroundTicker.
+   */
+  const checkHealth = () => {
+    if (stopped || !started) return;
+
+    if (retryTimer !== null) {
+      // A rejoin is already queued - but it is queued on a page timer, and a
+      // hidden tab can stretch a two-second wait into a minute. This tick is
+      // not throttled, so it is what actually makes the attempt on time.
+      if (Date.now() >= retryAt) {
+        clearRetry();
+        openChannel();
+      }
+      return;
+    }
+
+    if (isHealthy()) {
+      lastHealthyAt = Date.now();
+      setStatus('connected');
+      return;
+    }
+
+    if (!supabase.realtime.isConnected()) supabase.realtime.connect();
+    setStatus(everConnected ? 'reconnecting' : 'connecting');
+
+    // Give the library's own rejoin first refusal - it is quicker than a
+    // rebuild when the socket merely blinked. Past this window, whatever it is
+    // waiting for is not coming.
+    if (Date.now() - lastHealthyAt > STALL_TIMEOUT_MS) openChannel();
+  };
+
+  /**
+   * Recheck the connection the moment this tab could plausibly have missed
+   * something: brought back to the front, resumed after being frozen, or handed
+   * a network again.
+   *
+   * This is the path that matters most in practice. The room tab sits hidden
+   * behind the streaming tab for an entire episode, where the browser throttles
+   * its timers to a crawl and may freeze the page outright. Whatever the
+   * connection did while nobody was looking, coming back to it must not mean
+   * reloading the page.
+   */
+  const wake = () => {
+    if (stopped || !started) return;
+    if (!isHealthy()) {
+      reopenNow();
+      return;
+    }
+    lastHealthyAt = Date.now();
+    setStatus('connected');
+    // Prove the socket rather than trusting readyState: a connection dropped by
+    // something in the middle sits locally open with nothing at the other end,
+    // and a push is what discovers it. This also re-asserts our seat after a
+    // long absence. Rationed, because every track() appends a meta to our
+    // presence key that every other client then carries - see updatePresence -
+    // and switching tabs is something people do constantly.
+    const now = Date.now();
+    if (now - lastWakeTrackAt < WAKE_TRACK_COOLDOWN_MS) return;
+    lastWakeTrackAt = now;
+    trackSelf();
+  };
+
+  const onVisibility = () => {
+    if (document.visibilityState === 'visible') wake();
+  };
+
+  const addWakeListeners = () => {
+    if (typeof window === 'undefined') return;
+    document.addEventListener('visibilitychange', onVisibility);
+    document.addEventListener('resume', wake); // page lifecycle: back from frozen
+    window.addEventListener('online', wake);
+    window.addEventListener('focus', wake);
+    window.addEventListener('pageshow', wake);
+  };
+
+  const removeWakeListeners = () => {
+    if (typeof window === 'undefined') return;
+    document.removeEventListener('visibilitychange', onVisibility);
+    document.removeEventListener('resume', wake);
+    window.removeEventListener('online', wake);
+    window.removeEventListener('focus', wake);
+    window.removeEventListener('pageshow', wake);
+  };
+
   return {
     subscribe(event, handler) {
       if (!eventHandlers.has(event)) eventHandlers.set(event, []);
       eventHandlers.get(event)!.push(handler);
-      bindBroadcast(event);
+      // Handlers are registered before connect(); anything added after that is
+      // bound onto the live channel too, and onto every channel built later.
+      if (!boundEvents.has(event)) {
+        boundEvents.add(event);
+        if (channel) bindBroadcast(channel, event);
+      }
     },
 
     onPresenceChange(handler) {
@@ -357,19 +615,12 @@ export function createRealtimeChannel(roomCode: string, user: ChannelUser): Real
     },
 
     connect() {
-      if (connected) return;
-      connected = true;
-      statusHandler?.('connecting');
-      channel.subscribe((status) => {
-        if (status === 'SUBSCRIBED') {
-          trackSelf();
-          statusHandler?.('connected');
-        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
-          statusHandler?.('error');
-        } else if (status === 'CLOSED') {
-          statusHandler?.('disconnected');
-        }
-      });
+      if (started || stopped) return;
+      started = true;
+      setStatus('connecting');
+      addWakeListeners();
+      watchdog = createBackgroundTicker(WATCHDOG_INTERVAL_MS, checkHealth);
+      openChannel();
     },
 
     broadcast(event, payload) {
@@ -378,7 +629,7 @@ export function createRealtimeChannel(roomCode: string, user: ChannelUser): Real
         senderName: user.username,
         payload,
       };
-      void channel.send({ type: 'broadcast', event, payload: envelope });
+      void channel?.send({ type: 'broadcast', event, payload: envelope });
     },
 
     updatePresence(state) {
@@ -399,17 +650,27 @@ export function createRealtimeChannel(roomCode: string, user: ChannelUser): Real
 
     disconnect() {
       // Nothing may re-publish this key once we are on our way out - the
-      // self-reclaim below fires off presence syncs, which keep arriving until
-      // the channel is actually gone.
+      // self-reclaim above fires off presence syncs, which keep arriving until
+      // the channel is actually gone - and nothing may rebuild the connection
+      // either, which is what `stopped` settles for the supervisor.
       presenceReleased = true;
+      stopped = true;
+      clearRetry();
+      removeWakeListeners();
+      watchdog?.stop();
+      watchdog = null;
       eventHandlers.clear();
       boundEvents.clear();
       presenceHandler = null;
       const notify = statusHandler;
       statusHandler = null;
-      void channel.untrack().finally(() => {
-        void supabase.removeChannel(channel);
-      });
+      const dying = channel;
+      channel = null;
+      if (dying) {
+        void dying.untrack().finally(() => {
+          void supabase.removeChannel(dying);
+        });
+      }
       notify?.('disconnected');
     },
   };

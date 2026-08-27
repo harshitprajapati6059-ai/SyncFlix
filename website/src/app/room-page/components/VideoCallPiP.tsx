@@ -78,6 +78,19 @@ interface WebkitVideoElement extends HTMLVideoElement {
   autoPictureInPicture?: boolean;
 }
 
+/**
+ * Whether a stream is carrying a picture right now, as opposed to merely
+ * having a video track on it.
+ *
+ * `enabled` is our own camera toggle, `muted` is the far end's - a track
+ * failing either is attached and live but sending no frames.
+ */
+function hasLiveVideo(stream: MediaStream | null): boolean {
+  return Boolean(
+    stream?.getVideoTracks().some((t) => t.readyState === 'live' && t.enabled && !t.muted)
+  );
+}
+
 /** True where a single <video> can be floated out of the page. */
 function elementPipSupported(): boolean {
   if (typeof document === 'undefined') return false;
@@ -176,14 +189,31 @@ export default function VideoCallPiP({ children }: { children: React.ReactNode }
   // metadata hasn't loaded; and falling back to our own camera means the
   // button still does something when nobody else is sending video, instead of
   // returning silently as if it were broken.
+  //
+  // Once the window is actually floating, though, the element is left alone.
+  // Assigning srcObject to an element in picture-in-picture drops iOS and
+  // Android straight back out of it - and every call control changes something
+  // this effect watches: your own camera flag, your own screen-share flag, and
+  // (through `sendingVideo`) the far side's. That is what made muting or
+  // turning the camera off from the floating window tear the picture down
+  // mid-call. The one source change still worth taking while floating is a
+  // replacement for a picture that has genuinely stopped being one, since
+  // there is nothing left to protect.
   useEffect(() => {
     const el = elemVideoRef.current;
     if (!el) return;
+    const current = el.srcObject as MediaStream | null;
     const stream = remotePipStream ?? (videoCallState.inCall ? getLocalCallStream() : null);
-    if (el.srcObject !== stream) el.srcObject = stream;
+    if (current === stream) {
+      if (stream) void el.play().catch(() => {});
+      return;
+    }
+    if (elemPipActive && hasLiveVideo(current)) return;
+    el.srcObject = stream;
     if (stream) void el.play().catch(() => {});
   }, [
     elemPipSupported,
+    elemPipActive,
     remotePipStream,
     videoCallState.inCall,
     videoCallState.cameraOn,
@@ -211,14 +241,8 @@ export default function VideoCallPiP({ children }: { children: React.ReactNode }
   const enterElementPip = useCallback((viaGesture: boolean) => {
     const el = elemVideoRef.current as WebkitVideoElement | null;
     if (!el) return;
-    const stream = el.srcObject as MediaStream | null;
-    // `enabled` is our own camera toggle, `muted` is the far end's - a track
-    // failing either is attached and live but carrying no frames, and PiP
-    // opened on one is a black rectangle.
-    const hasVideo = Boolean(
-      stream?.getVideoTracks().some((t) => t.readyState === 'live' && t.enabled && !t.muted)
-    );
-    if (!hasVideo) {
+    // PiP opened on a stream with no picture in it is a black rectangle.
+    if (!hasLiveVideo(el.srcObject as MediaStream | null)) {
       // A floating window can only carry a picture. Say so rather than no-op.
       if (viaGesture)
         toast.info('Nothing to float yet - turn your camera on, or wait for someone else to.');

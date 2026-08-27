@@ -24,6 +24,19 @@ export function createClient() {
 
   return createBrowserClient(url, anonKey, {
     realtime: {
+      // The socket's keep-alive runs in a Web Worker instead of on the page's
+      // own timer. A room tab spends most of an episode hidden behind the
+      // streaming tab, and a hidden page's setTimeout is cut to roughly one
+      // wake-up a minute - so the heartbeat that is meant to go out every few
+      // seconds went out once a minute, by which time anything between us and
+      // Supabase had already dropped a socket it considered idle. A worker's
+      // timer is not part of that budget, so the heartbeat keeps its cadence
+      // no matter what tab is in front.
+      worker: typeof window !== 'undefined' && typeof Worker !== 'undefined',
+      // Comfortably inside the ~60s an idle WebSocket survives a proxy, and
+      // it doubles as how quickly a dead connection is noticed at all: a
+      // missed beat is what turns silence into a reconnect.
+      heartbeatIntervalMs: 15000,
       params: {
         // supabase-js defaults to 10 messages/second per client, which WebRTC
         // signaling blows straight through: bringing up one peer bursts an SDP

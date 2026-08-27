@@ -1,7 +1,7 @@
 /**
  * Netflix adapter.
  *
- * Netflix is a single-page app like YouTube, but with two platform quirks:
+ * Netflix is a single-page app like YouTube, but with three platform quirks:
  *   - It exposes no navigation event (nothing like `yt-navigate-finish`), so
  *     the engine's 1 s poll is the primary navigation detector; popstate is
  *     wired up only to catch back/forward a beat faster.
@@ -9,6 +9,9 @@
  *     stalls or errors the player, and play()/pause() behind Netflix's back get
  *     reverted by its own state machine. All three go through Netflix's
  *     internal player API via the main-world script (netflix-page.ts).
+ *   - The ad-supported tier stitches ads into the same element and timeline
+ *     (server-side insertion - there is no separate ad player to swap in and
+ *     out of) - see `isAdPlaying`.
  */
 
 import { NETFLIX_CMD_TYPE, type NetflixCommand, type NetflixCommandMessage } from '../messages';
@@ -24,6 +27,26 @@ function command(action: NetflixCommand, timeMs?: number): void {
 function parseVideoId(loc: Location): string | null {
   const match = loc.pathname.match(/^\/watch\/(\d+)/);
   return match ? match[1] : null;
+}
+
+/**
+ * Netflix's ad countdown ("0:14" beside the controls, ads left this break) is
+ * the only on-screen sign an ad break is playing - unlike Prime Video, Netflix
+ * stitches the ad into the same stream server-side, so there is no separate ad
+ * player or badge with a documented class name, and no skip button to key off.
+ *
+ * The class below is Netflix's own build hash for that countdown element, not
+ * a name Netflix publishes - reverse-engineered the same way every third-party
+ * Netflix ad-skipper has to (there is no public API for this). It is expected
+ * to rot the next time Netflix ships a new player build. That is an accepted
+ * trade: a miss just means an ad's position is broadcast as if it were the
+ * show's - exactly what happened before this existed - never a false positive
+ * that goes quiet on real content. `[class*=]` rather than an exact match, so
+ * a hash that grows a suffix in a later build still matches its prefix.
+ */
+function netflixAdCountdownVisible(): boolean {
+  const el = document.querySelector<HTMLElement>('span[class*="mmvz9h"]');
+  return !!el && el.getClientRects().length > 0 && /\d/.test(el.textContent ?? '');
 }
 
 export const netflixAdapter: PlatformAdapter = {
@@ -71,6 +94,10 @@ export const netflixAdapter: PlatformAdapter = {
   // wiped (no correction) or sticks (permanent drift). Drift is corrected by
   // seeking instead.
   canNudgeRate: false,
+
+  isAdPlaying() {
+    return netflixAdCountdownVisible();
+  },
 
   // Netflix is a DRM platform, and a transformed page cannot show protected
   // video: Chrome loses the protected overlay path and paints the picture

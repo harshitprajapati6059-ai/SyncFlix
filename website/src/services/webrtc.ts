@@ -41,6 +41,7 @@
  */
 
 import { installMediaDiagnostics } from './mediaDiagnostics';
+import { createBackgroundTicker, type BackgroundTicker } from './backgroundTicker';
 import { fallbackIceConfig, loadIceServers, type IceConfig } from './iceServers';
 import type { RealtimeChannel } from './realtimeService';
 import type {
@@ -296,6 +297,8 @@ const VIDEO_PARTICIPANT_THRESHOLD = 5;
 
 /** How often the watchdog re-checks every peer connection. */
 const WATCHDOG_INTERVAL_MS = 2000;
+/** How long a failed capture recovery waits before the device is asked for again. */
+const RECOVERY_COOLDOWN_MS = 5000;
 /** No progress for this long → restart ICE (initiator side drives this). */
 const ICE_RESTART_AFTER_MS = 8000;
 /** Still no progress for this long → tear the connection down and rebuild it. */
@@ -544,7 +547,7 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
   let currentPeerIds = new Set<string>();
   /** Latest presence-derived roster, kept so the grace period can be re-applied. */
   let presencePeerIds = new Set<string>();
-  let watchdog: ReturnType<typeof setInterval> | null = null;
+  let watchdog: BackgroundTicker | null = null;
   /** True once any connection has gathered a candidate through the relay. */
   let relayCandidateSeen = false;
   /** So the relay diagnostic below is logged once per call, not every tick. */
@@ -1136,6 +1139,14 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
     // dropped presence event self-corrects within a tick.
     reconcilePeers();
 
+    // Capture that the OS took away is repaired here rather than only when the
+    // tab comes back to the front. Coming back to the front is exactly what
+    // somebody using the floating window is not doing - they are on the call
+    // from picture-in-picture, with this document hidden - so a camera or mic
+    // that died while they were away used to stay dead for the rest of the
+    // call, with no way back but a reload. See recoverLocalMedia.
+    void recoverLocalMedia();
+
     // Snapshot: rebuildPeer() replaces entries in `peers`, and a Map visits
     // anything added mid-iteration - which would rebuild the same peer twice.
     Array.from(peers.keys()).forEach((peerId) => {
@@ -1205,14 +1216,31 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
     });
   };
 
+  /**
+   * Deliberately not setInterval.
+   *
+   * Everything above only happens if this timer actually fires, and the one
+   * situation the call most needs repairing in is the one where a page timer
+   * stops: the room tab in the background. That is not an edge case here - it
+   * is picture-in-picture, which exists precisely so the call can be used while
+   * the tab is behind something else, and it is a locked phone, and it is the
+   * streaming tab in front for the length of a film. A hidden page's timers are
+   * cut to roughly one wake-up a minute and a backgrounded phone's stop
+   * altogether, so a connection that blinked while the call was floating was
+   * never re-checked, never had its ICE restarted and never got rebuilt: it sat
+   * frozen until both people reloaded the page and joined again.
+   *
+   * A worker timer is outside that budget. The room channel's own watchdog was
+   * moved onto one for the same reason - see backgroundTicker.
+   */
   const startWatchdog = () => {
     if (watchdog) return;
-    watchdog = setInterval(runWatchdog, WATCHDOG_INTERVAL_MS);
+    watchdog = createBackgroundTicker(WATCHDOG_INTERVAL_MS, runWatchdog);
   };
 
   const stopWatchdog = () => {
     if (!watchdog) return;
-    clearInterval(watchdog);
+    watchdog.stop();
     watchdog = null;
   };
 
@@ -1581,6 +1609,11 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
     void refreshVideoInputs();
   };
 
+  /** When the last recovery was attempted, so a device that is gone isn't hammered. */
+  let lastRecoveryAt = 0;
+  /** Set while a recovery capture is in flight, so two ticks can't overlap. */
+  let recoveringMedia = false;
+
   /**
    * Re-acquire capture tracks the OS took away from us.
    *
@@ -1591,19 +1624,25 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
    * replaceTrack, so nothing has to renegotiate.
    */
   const recoverLocalMedia = async () => {
-    if (!inCall || !localStream || mediaUnavailableReason()) return;
+    if (!inCall || !localStream || mediaUnavailableReason() || recoveringMedia) return;
 
     const videoDead =
       cameraOn && (localStream.getVideoTracks()[0]?.readyState ?? 'ended') === 'ended';
     const audioDead = micOn && (localStream.getAudioTracks()[0]?.readyState ?? 'ended') === 'ended';
     if (!videoDead && !audioDead) return;
-
-    // Same endpoint discipline as every other capture: without it a recovery
-    // reopens the mic through `default` and re-arms the OS ducking that the
-    // rest of this file exists to avoid. See captureAudio.
-    if (audioDead && !micDeviceId) micDeviceId = await preferredMicDeviceId();
+    // Now that this runs on a timer as well as on tab focus, a device that is
+    // simply not coming back - held by another app, unplugged - would otherwise
+    // be asked for every two seconds for the rest of the call.
+    if (Date.now() - lastRecoveryAt < RECOVERY_COOLDOWN_MS) return;
+    lastRecoveryAt = Date.now();
+    recoveringMedia = true;
 
     try {
+      // Same endpoint discipline as every other capture: without it a recovery
+      // reopens the mic through `default` and re-arms the OS ducking that the
+      // rest of this file exists to avoid. See captureAudio.
+      if (audioDead && !micDeviceId) micDeviceId = await preferredMicDeviceId();
+
       const fresh = await navigator.mediaDevices.getUserMedia({
         video: videoDead ? cameraConstraints() : false,
         audio: audioDead ? audioConstraints() : false,
@@ -1629,6 +1668,8 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
       if (audioDead) void pinDedicatedMic();
     } catch (err) {
       console.warn('[SyncFlix] Failed to recover camera/mic after backgrounding:', err);
+    } finally {
+      recoveringMedia = false;
     }
   };
 

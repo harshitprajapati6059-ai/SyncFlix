@@ -84,15 +84,6 @@ export default function RoomHeader() {
     }
   };
 
-  const dotStatus =
-    connectionStatus === 'connected'
-      ? 'connected'
-      : connectionStatus === 'connecting'
-        ? 'connecting'
-        : connectionStatus === 'error'
-          ? 'error'
-          : 'disconnected';
-
   const menuItemClass =
     'flex items-center gap-3 w-full px-3 py-3 rounded-lg text-sm text-left text-foreground hover:bg-muted transition-colors';
 
@@ -149,10 +140,10 @@ export default function RoomHeader() {
         {/* Right: status + actions */}
         <div className="flex items-center gap-1 sm:gap-3 shrink-0">
           <span className="hidden sm:inline-flex">
-            <ConnectionDot status={dotStatus} showLabel />
+            <ConnectionDot status={connectionStatus} showLabel />
           </span>
           <span className="sm:hidden inline-flex px-1">
-            <ConnectionDot status={dotStatus} />
+            <ConnectionDot status={connectionStatus} />
           </span>
 
           {/* Phone: sharing is the one action worth a place on the bar. */}

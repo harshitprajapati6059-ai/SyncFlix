@@ -83,9 +83,20 @@ const ECHO_WINDOW_MS = 1000;
 const SEEK_ECHO_WINDOW_MS = 5000;
 /** A `seeked` landing this close to the commanded target counts as ours. */
 const SEEK_MATCH_TOLERANCE_S = 1.5;
-/** Extra quiet period once a commanded seek lands, covering the player's own
- *  pause/play churn either side of the buffer flush. */
-const SEEK_SETTLE_MS = 1500;
+/**
+ * Extra quiet period once a commanded seek lands, covering the player's own
+ * pause/play churn either side of the buffer flush.
+ *
+ * Kept short on purpose: this used to be 1500ms and blanket-swallowed *every*
+ * `seeked` event for a second and a half after a correction, a real user scrub
+ * included - someone nudged back onto sync and then immediately scrubbing
+ * further had that second seek silently dropped, with nothing broadcast and
+ * everyone else left exactly where they were. The churn this exists to absorb
+ * settles well inside this window; onSeeked below also checks isRemoteTarget()
+ * ahead of this, so a stray echo of our own seek is still recognised by where
+ * it lands, not just by when.
+ */
+const SEEK_SETTLE_MS = 500;
 /** How long we keep recognising a position the room told us to go to, so a
  *  late stray event about it can't be mistaken for the user. */
 const REMOTE_TARGET_MEMORY_MS = 5000;
@@ -410,11 +421,15 @@ function onSeeked(): void {
     }
     return;
   }
-  if (Date.now() < quietUntil) return;
-  // Last line of defence: a seek that lands exactly where the room last put us
-  // is the room's doing, however late it arrives. Without this a slow platform
-  // could still bounce a correction back at its sender.
+  // Checked ahead of the quiet window, not after it: a seek that lands exactly
+  // where the room last put us is the room's doing, however late it arrives -
+  // that's true whether or not the window has expired. Without this a slow
+  // platform could still bounce a correction back at its sender. Landing
+  // anywhere else is a real seek and goes out even while quiet: quietUntil is
+  // there to absorb echoes of *our own* command, not to hold the user's hands
+  // off the scrubber for its duration.
   if (isRemoteTarget(to)) return;
+  if (Date.now() < quietUntil) return;
 
   sendSync('SEEK', { from, to });
 }
