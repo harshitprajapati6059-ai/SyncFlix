@@ -32,6 +32,7 @@ import { useRoom } from '@/context/RoomContext';
 import { useIdleChrome } from '@/hooks/useIdleChrome';
 import CallStage from './CallStage';
 import { CallControls } from './VideoCallTiles';
+import { AppleEmojiText } from '@/components/AppleEmoji';
 
 /**
  * How long the controls stay after the pointer stops.
@@ -114,7 +115,7 @@ export default function CompanionCallStage() {
         </span>
         {presenter && (
           <span className="truncate px-2.5 py-1 rounded-full bg-primary/20 text-xs font-medium text-primary">
-            {presenter.username} is presenting
+            <AppleEmojiText text={presenter.username} size={12} /> is presenting
           </span>
         )}
       </div>

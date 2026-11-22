@@ -35,6 +35,7 @@ import {
   RemoteTile,
   type TileVariant,
 } from './VideoCallTiles';
+import { AppleEmojiText } from '@/components/AppleEmoji';
 
 /** Breathing room between the floating self-view and the edge of the stage. */
 const SELF_MARGIN = 12;
@@ -777,7 +778,8 @@ export default function CallStage({
           }`}
           style={{ bottom: bottomInset }}
         >
-          {spotlight.screenSharing ? `${spotlight.username} is presenting` : spotlight.username}
+          <AppleEmojiText text={spotlight.username} size={12} />
+          {spotlight.screenSharing ? ' is presenting' : ''}
         </span>
       )}
     </div>

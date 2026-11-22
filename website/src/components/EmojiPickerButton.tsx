@@ -5,6 +5,11 @@ import { createPortal } from 'react-dom';
 import dynamic from 'next/dynamic';
 import { Smile } from 'lucide-react';
 import type { EmojiClickData, EmojiStyle, Theme } from 'emoji-picker-react';
+import { appleEmojiUrlFromUnified } from '@/services/emojiAssets';
+
+// Our own self-hosted copy of the same artwork, so the panel paints from the
+// cache the rest of the room already warmed instead of from jsDelivr.
+const getEmojiUrl = (unified: string) => appleEmojiUrlFromUnified(unified);
 
 const EmojiPicker = dynamic(() => import('emoji-picker-react'), { ssr: false });
 
@@ -221,6 +226,7 @@ export default function EmojiPickerButton({
             <EmojiPicker
               onEmojiClick={handleEmojiClick}
               emojiStyle={APPLE}
+              getEmojiUrl={getEmojiUrl}
               theme={DARK}
               lazyLoadEmojis
               searchDisabled={false}

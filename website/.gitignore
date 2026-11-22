@@ -43,3 +43,5 @@ jest-test-results.json
 
 # Optional: if using TurboRepo or monorepo
 turbo/
+# Apple emoji artwork, copied from node_modules by scripts/sync-emoji.mjs
+public/emoji/

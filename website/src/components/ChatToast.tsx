@@ -69,7 +69,9 @@ function ChatToast({ username, body, isMention, extraCount, onOpen, onClose }: C
 
       <div className="flex-1 min-w-0">
         <div className="flex items-center gap-1.5">
-          <span className="text-[12.5px] font-semibold text-foreground truncate">{username}</span>
+          <span className="text-[12.5px] font-semibold text-foreground truncate">
+            <AppleEmojiText text={username} size={13} />
+          </span>
           {isMention && (
             <span className="shrink-0 inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded-full bg-[var(--status-warning-bg)] text-[var(--status-warning)] text-[9.5px] font-semibold">
               <AtSign size={9} strokeWidth={2.5} />

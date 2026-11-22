@@ -330,10 +330,10 @@ function ChatMessageRow({
           <button
             type="button"
             onClick={() => onMentionUser(message.username)}
-            title={`Mention ${message.username}`}
+            title={`Mention $<AppleEmojiText text={message.username} size={12} />`}
             className="max-w-full truncate text-[10px] text-muted-foreground font-medium px-1 hover:text-primary transition-colors"
           >
-            {message.username}
+            <AppleEmojiText text={message.username} size={12} />
           </button>
         )}
 

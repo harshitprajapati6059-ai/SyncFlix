@@ -55,13 +55,7 @@ export default function RootLayout({
       className={`${geistSans.variable} ${geistMono.variable} dark`}
       suppressHydrationWarning
     >
-      <head>
-        {/* Every emoji in the app is an Apple PNG from this host. Opening the
-            connection during page load means the first one costs an image
-            rather than an image plus a DNS lookup and a TLS handshake. */}
-        <link rel="preconnect" href="https://cdn.jsdelivr.net" crossOrigin="anonymous" />
-        <link rel="dns-prefetch" href="https://cdn.jsdelivr.net" />
-      </head>
+      <head></head>
       <body className={geistSans.className} suppressHydrationWarning>
         {children}
         {/* Mirrors document.hidden onto <html> so CSS can pause looping

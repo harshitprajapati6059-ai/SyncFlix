@@ -21,6 +21,16 @@ const nextConfig = {
     '*.loca.lt',
   ],
   devIndicators: false,
+  // Apple emoji art (scripts/sync-emoji.mjs). The folder name carries the
+  // dataset version, so a file at a given URL never changes: cache it forever.
+  async headers() {
+    return [
+      {
+        source: '/emoji/:path*',
+        headers: [{ key: 'Cache-Control', value: 'public, max-age=31536000, immutable' }],
+      },
+    ];
+  },
   // Off by default: generating them lengthens every production build, and the
   // maps are then served publicly. Set BROWSER_SOURCE_MAPS=1 for a build you
   // actually need to debug minified stack traces from.
@@ -37,12 +47,7 @@ const nextConfig = {
     minimumCacheTTL: 60,
     qualities: [75, 85, 100],
   },
-  webpack(
-    config,
-    {
-      dev: dev
-    }
-  ) {
+  webpack(config, { dev: dev }) {
     if (dev) {
       const ignoredPaths = (process.env.WATCH_IGNORED_PATHS || '')
         .split(',')

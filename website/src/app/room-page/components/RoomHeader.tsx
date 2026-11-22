@@ -24,6 +24,7 @@ import HowToUseModal from './HowToUseModal';
 import { useRoom } from '@/context/RoomContext';
 import { useIsTouchDevice } from '@/hooks/useMediaQuery';
 import { buildInviteLink } from '@/utils/roomCode';
+import { AppleEmojiText } from '@/components/AppleEmoji';
 
 /**
  * Room header.
@@ -208,7 +209,7 @@ export default function RoomHeader() {
                   className="text-xs text-muted-foreground font-medium truncate max-w-[9rem]"
                   title={currentUser.username}
                 >
-                  {currentUser.username}
+                  <AppleEmojiText text={currentUser.username} size={13} />
                 </span>
                 <RoleBadge role={currentUser.role} size="sm" />
               </div>
@@ -249,7 +250,7 @@ export default function RoomHeader() {
         {currentUser && (
           <div className="flex items-center justify-between gap-2 px-3 py-2.5 mb-1 border-b border-border">
             <span className="text-sm font-medium text-foreground truncate">
-              {currentUser.username}
+              <AppleEmojiText text={currentUser.username} size={13} />
             </span>
             <RoleBadge role={currentUser.role} size="sm" />
           </div>

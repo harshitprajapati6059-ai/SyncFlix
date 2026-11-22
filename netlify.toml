@@ -12,3 +12,10 @@
 
 [[plugins]]
   package = "@netlify/plugin-nextjs"
+
+# Apple emoji art is versioned by folder (see website/scripts/sync-emoji.mjs),
+# so a file never changes at its URL.
+[[headers]]
+  for = "/emoji/*"
+  [headers.values]
+    Cache-Control = "public, max-age=31536000, immutable"

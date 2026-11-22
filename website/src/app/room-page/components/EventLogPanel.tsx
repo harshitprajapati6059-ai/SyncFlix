@@ -5,6 +5,7 @@ import { Activity } from 'lucide-react';
 import { useRoom } from '@/context/RoomContext';
 import { getEventMeta } from '@/utils/eventColors';
 import { formatTimestamp } from '@/utils/time';
+import { AppleEmojiText } from '@/components/AppleEmoji';
 
 export default function EventLogPanel() {
   const { events } = useRoom();
@@ -52,7 +53,7 @@ export default function EventLogPanel() {
                   <div className="flex items-center gap-1.5 flex-wrap">
                     <span className={`text-xs font-semibold ${meta.colorClass}`}>{meta.label}</span>
                     <span className="text-[10px] text-muted-foreground truncate">
-                      by {evt?.username}
+                      by <AppleEmojiText text={evt?.username} size={11} />
                     </span>
                   </div>
 

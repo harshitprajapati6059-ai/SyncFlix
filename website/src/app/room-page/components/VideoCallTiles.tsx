@@ -348,7 +348,11 @@ function TileLabel({
   return (
     <div className="absolute bottom-1.5 left-1.5 right-1.5 flex items-center gap-1 pointer-events-none">
       <span className="flex items-center gap-1 min-w-0 px-1.5 py-0.5 rounded-md bg-black/55 backdrop-blur-[2px] text-[10px] font-medium text-white">
-        {!compact && <span className="truncate">{name}</span>}
+        {!compact && (
+          <span className="truncate">
+            <AppleEmojiText text={name} size={12} />
+          </span>
+        )}
         {sharing && <MonitorUp size={10} className="shrink-0 text-primary" />}
         {muted && <MicOff size={10} className="shrink-0" />}
         {silenced && <VolumeX size={10} className="shrink-0 text-[var(--status-error)]" />}
@@ -479,7 +483,7 @@ export function ReactionOverlay({ reactions }: { reactions: CallReaction[] }) {
               Windows is a different drawing to the one the sender picked. */}
           <AppleEmojiText text={r.emoji} size={32} className="drop-shadow-lg leading-none" />
           <span className="px-1 rounded bg-black/55 text-[9px] font-medium text-white whitespace-nowrap">
-            {r.username}
+            <AppleEmojiText text={r.username} size={11} />
           </span>
         </div>
       ))}

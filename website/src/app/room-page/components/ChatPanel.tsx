@@ -22,6 +22,7 @@ import { useRoom } from '@/context/RoomContext';
 import type { ChatMessage, ChatReplyRef } from '@/types/room';
 import { AppleEmojiText } from '@/components/AppleEmoji';
 import EmojiPickerButton from '@/components/EmojiPickerButton';
+import AppleEmojiInput from '@/components/AppleEmojiInput';
 import ChatMessageRow from './ChatMessageRow';
 import {
   activeMentionQuery,
@@ -429,7 +430,12 @@ export default function ChatPanel() {
             <span className="w-0.5 shrink-0 bg-primary" />
             <div className="min-w-0 flex-1 py-1.5">
               <p className="text-[10px] font-semibold text-primary truncate">
-                Replying to {replyTo.userId === myId ? 'yourself' : replyTo.username}
+                Replying to{' '}
+                {replyTo.userId === myId ? (
+                  'yourself'
+                ) : (
+                  <AppleEmojiText text={replyTo.username} size={11} />
+                )}
               </p>
               <p className="text-[10px] text-muted-foreground truncate">
                 <AppleEmojiText text={replyTo.message} size={11} />
@@ -473,7 +479,7 @@ export default function ChatPanel() {
                   </span>
                   <span className="min-w-0">
                     <span className="block text-xs font-semibold text-foreground truncate">
-                      {target.username}
+                      <AppleEmojiText text={target.username} size={13} />
                     </span>
                     {target.userId === MENTION_EVERYONE && (
                       <span className="block text-[9px] text-muted-foreground">
@@ -487,8 +493,9 @@ export default function ChatPanel() {
           )}
 
           <div className="flex items-center gap-2 bg-input border border-border rounded-xl px-3 py-2 focus-within:border-ring focus-within:ring-1 focus-within:ring-ring transition-all duration-150">
-            <input
+            <AppleEmojiInput
               ref={inputRef}
+              wrapperClassName="flex-1 min-w-0"
               type="text"
               value={input}
               onChange={(e) => {
@@ -503,7 +510,7 @@ export default function ChatPanel() {
               maxLength={MAX_MESSAGE_LENGTH}
               // text-base below sm keeps iOS from zooming the room in the
               // moment this is focused; see .input-field for the full note.
-              className="flex-1 min-w-0 bg-transparent text-base sm:text-xs text-foreground placeholder:text-muted-foreground outline-none"
+              className="bg-transparent text-base sm:text-xs text-foreground placeholder:text-muted-foreground outline-none"
             />
             <button
               type="button"

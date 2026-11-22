@@ -1,21 +1,18 @@
 /**
  * Apple emoji artwork: where it comes from, and getting it here early.
  *
- * Every emoji in the app is an Apple PNG served per glyph from jsDelivr (see
- * AppleEmojiText and EmojiPickerButton). Fetched on demand that means the first
- * emoji anyone sends pays for a DNS lookup, a TLS handshake and an image, and
- * the first tap on the picker pays for its JavaScript chunk on top - which is
- * the pause you feel before the panel fills in.
+ * Every emoji in the app is an Apple PNG served from our own origin (copied out
+ * of emoji-datasource-apple by scripts/sync-emoji.mjs). It used to come from
+ * jsDelivr, and the first emoji in a room paid for a third-party DNS lookup, a
+ * TLS handshake and a cold CDN edge before it could paint - the blank-then-pop
+ * you could see in chat. Same-origin, it rides the connection the page already
+ * has, and the versioned folder lets it be cached forever.
  *
- * None of that has to happen at the moment of the tap. warmEmojiAssets pulls
- * the picker's code and the artwork the room is most likely to need while the
- * page is idle, so by the time anyone opens chat or throws a reaction the
- * browser is serving both from cache. Paired with the preconnect in the root
- * layout, which opens the connection before there is anything to put on it.
+ * warmEmojiAssets pulls the picker's code and the artwork the room is most
+ * likely to need while the page is idle, so by the time anyone opens chat or
+ * throws a reaction the browser is serving both from memory.
  */
-
-/** Same host and size the picker uses; anything else would warm the wrong cache. */
-const APPLE_CDN = 'https://cdn.jsdelivr.net/npm/emoji-datasource-apple/img/apple/64';
+import { EMOJI_FILES, EMOJI_SET_PATH, EMOJI_WARM } from './emojiIndex.generated';
 
 /**
  * Everything on a one-tap row: the call's reaction bar and the chat's reaction
@@ -24,45 +21,101 @@ const APPLE_CDN = 'https://cdn.jsdelivr.net/npm/emoji-datasource-apple/img/apple
  */
 export const QUICK_REACTION_EMOJI = ['👍', '❤️', '😂', '🎉', '👏', '😮', '😢', '🔥'];
 
-// An emoji sequence maps to one file name forever, so this is safe to keep for
-// the life of the page rather than recomputing per render.
-const unifiedCache = new Map<string, string>();
+const FE0F = 0xfe0f;
 
-/** The dataset's name for an emoji: its code points, hyphenated, lower case hex. */
-export function toUnified(sequence: string): string {
-  const cached = unifiedCache.get(sequence);
-  if (cached) return cached;
-  const unified = Array.from(sequence)
-    .map((char) => char.codePointAt(0)!.toString(16))
+/**
+ * Lookup key for an emoji: its code points minus any U+FE0F, in bare hex.
+ *
+ * The variation selector is the inconsistent part of emoji text. A keyboard may
+ * send "❤" or "❤️", Windows' panel and the picker disagree about "☺️", and the
+ * dataset only has a file under one spelling. Keying without it lets every
+ * spelling find the same artwork.
+ */
+function keyOfCodePoints(points: number[]): string {
+  return points
+    .filter((p) => p !== FE0F)
+    .map((p) => p.toString(16))
     .join('-');
-  unifiedCache.set(sequence, unified);
-  return unified;
 }
 
-export function appleEmojiUrl(sequence: string): string {
-  return appleEmojiUrlFromUnified(toUnified(sequence));
+let fileByKey: Map<string, string> | null = null;
+function index(): Map<string, string> {
+  if (fileByKey) return fileByKey;
+  fileByKey = new Map();
+  for (const name of EMOJI_FILES.split('|')) {
+    const key = keyOfCodePoints(name.split('-').map((h) => parseInt(h, 16)));
+    // First spelling wins; the dataset never has two files for one key.
+    if (!fileByKey.has(key)) fileByKey.set(key, name);
+  }
+  return fileByKey;
+}
+
+// An emoji sequence maps to one file forever, so cache for the page's life.
+const fileCache = new Map<string, string | null>();
+
+/**
+ * The artwork file name for an emoji as typed, or null when the Apple set has
+ * no art for it (a sequence newer than the dataset, or text emoji-regex matched
+ * that is not really an emoji).
+ */
+export function emojiFileFor(sequence: string): string | null {
+  const cached = fileCache.get(sequence);
+  if (cached !== undefined) return cached;
+  const points = Array.from(sequence).map((c) => c.codePointAt(0)!);
+  const map = index();
+  let file = map.get(keyOfCodePoints(points)) ?? null;
+  // A ZWJ sequence the set lacks often has its first emoji alone (e.g. a new
+  // family combination): better that than a native glyph in the middle of
+  // Apple art. Only falls back when the lead is itself an emoji with art.
+  if (!file && points.includes(0x200d)) {
+    const lead = points.slice(0, points.indexOf(0x200d));
+    file = map.get(keyOfCodePoints(lead)) ?? null;
+  }
+  fileCache.set(sequence, file);
+  return file;
+}
+
+export function appleEmojiUrlFromFile(file: string): string {
+  return `${EMOJI_SET_PATH}/${file}.png`;
+}
+
+/** URL for an emoji as typed, or null when there is no Apple art for it. */
+export function appleEmojiUrl(sequence: string): string | null {
+  const file = emojiFileFor(sequence);
+  return file ? appleEmojiUrlFromFile(file) : null;
+}
+
+/** The picker addresses art by the dataset's own unified name. */
+export function appleEmojiUrlFromUnified(unified: string): string {
+  return appleEmojiUrlFromFile(unified.toLowerCase());
 }
 
 /**
- * The same artwork, addressed by a unified name that has already been computed.
- *
- * AppleEmojiText segments a message into unified names once and caches them, so
- * it has nothing to convert by the time it needs a URL. Going back through
- * appleEmojiUrl would mean re-deriving the sequence it started from.
+ * URLs whose image has finished loading in this page. An <img> for one of these
+ * paints in the same frame it mounts, so AppleEmojiText can skip its fade-in.
  */
-export function appleEmojiUrlFromUnified(unified: string): string {
-  return `${APPLE_CDN}/${unified}.png`;
-}
+export const loadedEmojiUrls = new Set<string>();
+// Held so the decoded bitmaps are not collected while the page lives.
+const keepAlive: HTMLImageElement[] = [];
 
-let warmed = false;
-
-/** Fetch at a priority that never competes with video, UI or the call. */
-function preload(sequence: string) {
+function preloadUrl(url: string) {
+  if (loadedEmojiUrls.has(url)) return;
   const img = new Image();
   img.fetchPriority = 'low';
   img.decoding = 'async';
-  img.src = appleEmojiUrl(sequence);
+  img.onload = () => loadedEmojiUrls.add(url);
+  img.src = url;
+  keepAlive.push(img);
 }
+
+/** Start loading an emoji's art now, e.g. the moment it is typed or picked. */
+export function preloadEmoji(sequence: string) {
+  if (typeof window === 'undefined') return;
+  const url = appleEmojiUrl(sequence);
+  if (url) preloadUrl(url);
+}
+
+let warmed = false;
 
 /**
  * Warm the emoji pack in the background. Safe to call from anywhere, any number
@@ -80,12 +133,23 @@ export function warmEmojiAssets(extra: string[] = []) {
     // download. Failure here is not worth reporting: the dynamic import in
     // EmojiPickerButton will simply try again when the panel is opened.
     void import('emoji-picker-react').catch(() => {});
-    new Set([...QUICK_REACTION_EMOJI, ...extra]).forEach(preload);
+    new Set([...QUICK_REACTION_EMOJI, ...extra]).forEach(preloadEmoji);
+    // Then the picker's first page, in small idle slices so a room that is
+    // busy connecting a call never feels it.
+    const rest = EMOJI_WARM.split('|');
+    const slice = () => {
+      rest.splice(0, 16).forEach((f) => preloadUrl(appleEmojiUrlFromFile(f)));
+      if (rest.length) schedule(slice);
+    };
+    schedule(slice);
   };
 
+  schedule(run, 4000);
+}
+
+function schedule(fn: () => void, timeout = 2000) {
   // Idle, so a room that is still connecting, negotiating a call or loading a
   // video gets the network to itself first.
-  if (typeof window.requestIdleCallback === 'function')
-    window.requestIdleCallback(run, { timeout: 4000 });
-  else window.setTimeout(run, 1500); // Safari, which still has no idle callback.
+  if (typeof window.requestIdleCallback === 'function') window.requestIdleCallback(fn, { timeout });
+  else window.setTimeout(fn, 300); // Safari, which still has no idle callback.
 }

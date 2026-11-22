@@ -6,6 +6,7 @@ import { useRoom } from '@/context/RoomContext';
 import RoleBadge from '@/components/ui/RoleBadge';
 import ConnectionDot from '@/components/ui/ConnectionDot';
 import { relativeTime } from '@/utils/time';
+import { AppleEmojiText } from '@/components/AppleEmoji';
 
 /** How long a pending "Make host" click stays armed before reverting. */
 const CONFIRM_TIMEOUT_MS = 4000;
@@ -90,7 +91,7 @@ export default function UsersPanel() {
                   {/* Name + last seen */}
                   <div className="min-w-0">
                     <p className="text-sm font-semibold text-foreground truncate">
-                      {user?.username}
+                      <AppleEmojiText text={user?.username} size={13} />
                       {tags.has(user.userId) && (
                         <span className="ml-1.5 text-[10px] font-mono-data font-medium text-muted-foreground">
                           {tags.get(user.userId)}
