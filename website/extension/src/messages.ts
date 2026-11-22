@@ -21,6 +21,24 @@ export const EXT_SOURCE = 'syncflix-ext';
 
 export const PROTOCOL_VERSION = 1;
 
+// ─── Which sites may drive the extension ─────────────────────────────────────
+
+/**
+ * SyncFlix origins the worker trusts outright.
+ *
+ * The bridge is injected far more widely than this - every *.netlify.app site
+ * and every dev-tunnel host, so a room served from a deploy preview or a tunnel
+ * works - and anyone at all can put a page on those. Injection is not trust: a
+ * bridge on any other origin is held at arm's length (no player events, no
+ * video identity, no commands) until the user allows that origin once from the
+ * popup. Without this, any page on a free host could drive your player, read
+ * what you are watching, and dock itself into your Netflix tab.
+ */
+export const TRUSTED_SITE_ORIGINS: readonly string[] = [
+  'https://syncflix.netlify.app',
+  'http://localhost:4028',
+];
+
 // ─── Room identity (for the docked sidebar) ─────────────────────────────────
 
 /**
@@ -97,6 +115,40 @@ export interface ExtensionStatePayload {
    * connected would put the same person in the call twice.
    */
   sidebarActive: boolean;
+  /**
+   * True when this page's origin hasn't been allowed to use the extension yet
+   * (see TRUSTED_SITE_ORIGINS). Every other field is blanked while it is.
+   */
+  needsApproval?: boolean;
+}
+
+/** What the popup is told: the state, plus the sites waiting to be allowed. */
+export interface PopupStatePayload extends ExtensionStatePayload {
+  pendingOrigins: string[];
+}
+
+// ─── Validation of what crosses from a page ──────────────────────────────────
+// Page content is not ours: anything arriving from a window message is checked
+// for shape before the worker acts on it or hands it to another tab.
+
+const SYNC_EVENT_TYPES: readonly SyncEventType[] = [
+  'PLAY',
+  'PAUSE',
+  'SEEK',
+  'POSITION_UPDATE',
+  'PLAYBACK_SPEED',
+];
+
+export function isSyncEnvelope(value: unknown): value is SyncEventEnvelope {
+  if (!value || typeof value !== 'object') return false;
+  const { event, payload } = value as Partial<SyncEventEnvelope>;
+  return (
+    typeof event === 'string' &&
+    SYNC_EVENT_TYPES.includes(event) &&
+    !!payload &&
+    typeof payload === 'object' &&
+    !Array.isArray(payload)
+  );
 }
 
 // ─── window.postMessage envelopes ───────────────────────────────────────────
@@ -112,7 +164,8 @@ export interface WindowEnvelope {
     | 'HOST_VIDEO'
     | 'ROOM_INFO'
     | 'OPEN_SIDEBAR'
-    | 'CLOSE_SIDEBAR';
+    | 'CLOSE_SIDEBAR'
+    | 'FORGET_ROOM';
   payload?: unknown;
 }
 
@@ -157,7 +210,13 @@ export type PortMessage =
    * has no idea which room it belongs to until it's told.
    */
   | { type: 'OPEN_SIDEBAR'; payload?: RoomInfo; call?: CallHandoff }
-  | { type: 'CLOSE_SIDEBAR' };
+  | { type: 'CLOSE_SIDEBAR' }
+  /** Page → worker: the user left the room - stop offering it on streaming pages. */
+  | { type: 'FORGET_ROOM' };
+
+/** One-shot messages from the popup (no port). */
+export type PopupRequest =
+  { type: 'GET_STATE' } | { type: 'OPEN_SIDEBAR' } | { type: 'APPROVE_ORIGIN'; origin: string };
 
 /** Port names, so the service worker knows which kind of tab connected. */
 export const BRIDGE_PORT = 'bridge';

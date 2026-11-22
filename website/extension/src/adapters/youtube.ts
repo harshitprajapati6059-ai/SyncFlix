@@ -25,8 +25,18 @@ export const youtubeAdapter: PlatformAdapter = {
   },
 
   findVideo() {
+    // No video id means no video page - the home feed, search, a channel. Those
+    // pages still hold players: hover previews autoplay thumbnails in their own
+    // `video.html5-main-video`, which a bare selector would adopt, so the room
+    // would sync against whatever thumbnail the mouse last crossed.
+    if (!parseVideoId(window.location)) return null;
+    // Shorts run in a player of their own; the watch page's #movie_player can
+    // linger hidden behind them, paused on the last video watched.
+    if (window.location.pathname.startsWith('/shorts/')) {
+      return document.querySelector<HTMLVideoElement>('#shorts-player video');
+    }
     return (
-      document.querySelector<HTMLVideoElement>('video.html5-main-video') ??
+      document.querySelector<HTMLVideoElement>('#movie_player video.html5-main-video') ??
       document.querySelector<HTMLVideoElement>('#movie_player video')
     );
   },
@@ -42,5 +52,19 @@ export const youtubeAdapter: PlatformAdapter = {
 
   onNavigation(callback) {
     document.addEventListener('yt-navigate-finish', callback);
+  },
+
+  // YouTube plays its ads in the very same <video> element as the video, with
+  // the ad's own timeline: a pre-roll reports 0:00-0:15 under the real video's
+  // id. Without this the host's heartbeat broadcast the ad's position and
+  // dragged every viewer back to the start of the video. The player root
+  // carries `ad-showing` (and `ad-interrupting` for mid-rolls) for the length
+  // of a break - long-standing classes every ad-aware YouTube tool keys off.
+  isAdPlaying() {
+    return (
+      document.querySelector(
+        '#movie_player.ad-showing, #movie_player.ad-interrupting, #shorts-player.ad-showing'
+      ) !== null
+    );
   },
 };

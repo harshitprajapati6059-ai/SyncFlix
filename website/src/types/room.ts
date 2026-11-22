@@ -90,6 +90,11 @@ export interface ExtensionState {
    * twice. The sidebar itself ignores it - see `isCompanionSurface`.
    */
   sidebarActive: boolean;
+  /**
+   * True when the extension is installed but this site has not been allowed in
+   * its popup yet, so it can see the room but will not act for it.
+   */
+  needsApproval?: boolean;
 }
 
 /** The video the room host is currently watching, as learned from their events. */
@@ -109,10 +114,76 @@ export interface HostVideo {
  * ticker - owns the local playback clock.
  */
 export interface InPagePlayerState {
-  /** True once a real YouTube player is mounted and holding a video. */
+  /** True once a real player is mounted and holding a video. */
   active: boolean;
   videoId: string | null;
   videoUrl: string | null;
+  /**
+   * Which in-page surface is mounted.
+   *
+   * 'youtube' embeds the IFrame API; 'local' drives a plain <video> fed from a
+   * file on this machine. They are alternatives, never both at once - the room
+   * has one local clock and two players would fight over it.
+   */
+  source: InPageSource;
+}
+
+export type InPageSource = 'youtube' | 'local';
+
+// ─── Local files ─────────────────────────────────────────────────────────────
+
+/**
+ * A file the viewer picked off their own disk.
+ *
+ * The file itself never leaves this machine - SyncFlix syncs clocks, not video
+ * (see PROJECT_RULES: content is never stored or redistributed). What goes on
+ * the wire is the identity below, so peers can tell whether they are watching
+ * the same thing.
+ */
+export interface LocalMediaFile {
+  /** Synthetic, content-derived id. See `localVideoId` in services/localMedia. */
+  videoId: string;
+  /** Filename with extension stripped, normalised for display. */
+  title: string;
+  /** Raw filename as picked, for the "is this the right file?" readout. */
+  fileName: string;
+  /** Bytes on disk. Used for the bitrate readout, not for matching. */
+  size: number;
+  /** Seconds, from the element's metadata. 0 until it loads. */
+  duration: number;
+  /** Natural height in px (2160, 1080, …). 0 until metadata loads. */
+  height: number;
+  /** Natural width in px. 0 until metadata loads. */
+  width: number;
+  /** The blob: URL backing the element. Revoked when the file is dropped. */
+  objectUrl: string;
+  /**
+   * True once the browser has actually opened the file and reported real
+   * dimensions.
+   *
+   * Established by trying, never predicted from the extension: a container is a
+   * separate question from the codecs inside it, and only the browser can
+   * answer the second.
+   */
+  readable: boolean;
+}
+
+/**
+ * One selectable rendition of the same title.
+ *
+ * A single file has exactly one, which is why the quality menu stays hidden
+ * until a second file for the same title is loaded: offering a menu with one
+ * entry would imply a choice that does not exist.
+ */
+export interface LocalQualityOption {
+  /** Identifies the rendition within its group; the LocalMediaFile's videoId. */
+  id: string;
+  /** Short label: "2160p", "1080p", … derived from height. */
+  label: string;
+  height: number;
+  /** Approximate Mbps, from size / duration. 0 when duration is unknown. */
+  bitrateMbps: number;
+  file: LocalMediaFile;
 }
 
 // ─── Chat ────────────────────────────────────────────────────────────────────
@@ -179,7 +250,11 @@ export type SyncEventType =
   | 'CHAT_DELETE'
   | 'CALL_REACTION'
   | 'HOST_TRANSFER'
-  | 'WEBRTC_SIGNAL';
+  | 'WEBRTC_SIGNAL'
+  // A (re)joining client asking the room where playback is, and the answer.
+  // What lets a reloaded host pick the room up instead of resetting it.
+  | 'STATE_REQUEST'
+  | 'ROOM_STATE';
 
 export interface SyncEvent {
   id: string;
@@ -423,7 +498,11 @@ export interface RoomContextState {
   connectionStatus: 'connecting' | 'connected' | 'reconnecting' | 'disconnected' | 'error';
   events: SyncEvent[];
   chatMessages: ChatMessage[];
-  /** The video the host is watching, for the "open the same video" link. */
+  /**
+   * The video the room is on, for the "open the same video" link. Viewers learn
+   * it from the host's heartbeat; on the host it outlives the player that set
+   * it, so closing or reloading the player does not take it off the room.
+   */
   hostVideo: HostVideo;
   /** True when our player tab is on a different video than the host. */
   videoMismatch: boolean;

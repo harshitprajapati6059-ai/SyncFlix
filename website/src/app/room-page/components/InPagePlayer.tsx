@@ -3,7 +3,15 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertCircle, Play } from 'lucide-react';
 import { useRoom } from '@/context/RoomContext';
-import { loadYouTubeApi, parseYouTubeId, youTubeWatchUrl, type YTPlayer } from '@/services/youtube';
+import {
+  isYouTubePlaylistOnly,
+  loadYouTubeApi,
+  parseYouTubeId,
+  parseYouTubeStart,
+  youTubeWatchUrl,
+  type YTPlayer,
+} from '@/services/youtube';
+import { isLocalVideoId } from '@/services/localMedia';
 
 /**
  * In-page YouTube player - the extension-free playback path.
@@ -23,6 +31,7 @@ import { loadYouTubeApi, parseYouTubeId, youTubeWatchUrl, type YTPlayer } from '
 /** YouTube player states. The API exposes these, but we also read them in the
  *  position poll where the namespace isn't in scope. */
 const PLAYING = 1;
+const PAUSED = 2;
 const BUFFERING = 3;
 
 /** Position poll / local report cadence. */
@@ -49,7 +58,7 @@ const CORRECT_THRESHOLD = 1.5;
 /** Minimum gap between corrective seeks, so we never seek-thrash. */
 const CORRECT_COOLDOWN_MS = 3000;
 
-type EchoKind = 'play' | 'pause' | 'seek';
+type EchoKind = 'play' | 'pause' | 'seek' | 'rate';
 
 /**
  * Turn an IFrame API error code into something actionable.
@@ -87,6 +96,7 @@ export default function InPagePlayer() {
     playbackState,
     inPagePlayer,
     setInPageVideo,
+    clearRoomVideo,
     reportInPagePosition,
     registerPositionSampler,
     subscribeRemoteSync,
@@ -130,10 +140,32 @@ export default function InPagePlayer() {
     return true;
   }, []);
 
+  /**
+   * Where the host's pasted link asked to start (`?t=1m30s`), consumed by the
+   * next player built. A ref because it belongs to one load, not to the video:
+   * re-rendering must not re-apply it.
+   */
+  const startAt = useRef(0);
+
+  // The room's video id is shared by both in-page sources. A local file's id
+  // ("local:…") is not a YouTube video, and handing it to the embed produced
+  // an "invalid link" error card for every viewer on this tab.
+  const hostOnLocalFile = !amHost && isLocalVideoId(hostVideo.videoId);
+
   // Position bookkeeping for seek detection and correction cooldown.
   const lastTick = useRef<{ at: number; time: number } | null>(null);
   const lastCorrection = useRef(0);
   const gestureTimeout = useRef<number | null>(null);
+  /**
+   * Until when a PLAYING is to be turned straight back into a pause.
+   *
+   * A player that has never started (unstarted or cued) starts playing when it
+   * is seeked - that is the IFrame API's documented behaviour, not a glitch. A
+   * late joiner pulled onto a *paused* room's position therefore began to play,
+   * and its PLAYING went out as "someone pressed play": joining a paused room
+   * started it for everyone.
+   */
+  const holdPaused = useRef(0);
 
   // ─── Surrender the clock on unmount ────────────────────────────────────────
   // e.g. the extension attaches mid-session and RoomLayout swaps us out. Leaving
@@ -141,12 +173,24 @@ export default function InPagePlayer() {
   // videoId on the host's heartbeat with no player left to back it up.
   useEffect(() => () => setInPageVideo(null), [setInPageVideo]);
 
-  // ─── A viewer always follows the host's video ──────────────────────────────
+  // ─── The player follows the room's video ───────────────────────────────────
+  // Always for a viewer. For the host only while it holds nothing: the room
+  // outlives the host's player (a reload, closing it, switching source), and a
+  // host coming back to it gets the room's video rather than an empty picker.
   useEffect(() => {
-    if (amHost) return;
-    if (!hostVideo.videoId) return;
-    if (hostVideo.videoId === videoId) return;
-    setInPageVideo(hostVideo.videoId);
+    const target = hostVideo.videoId;
+    // The room has no video (the host pressed "Change video"), or the host
+    // moved to a file: let go of the YouTube video rather than keep a player
+    // (and a claim on the room's clock) for something nobody is on. The host's
+    // own player is theirs to close.
+    if (!target || isLocalVideoId(target)) {
+      if (!amHost && videoId) setInPageVideo(null);
+      return;
+    }
+    if (target === videoId) return;
+    // A host already holding a video is what moves the room, not the reverse.
+    if (amHost && videoId) return;
+    setInPageVideo(target);
   }, [amHost, hostVideo.videoId, videoId, setInPageVideo]);
 
   // ─── Create / tear down the player ─────────────────────────────────────────
@@ -158,6 +202,8 @@ export default function InPagePlayer() {
     // Captured for the cleanup: the Map itself is stable, but reading the ref
     // during teardown is what the exhaustive-deps rule warns about.
     const pending = echo.current;
+    const start = startAt.current;
+    startAt.current = 0;
 
     loadYouTubeApi()
       .then((YT) => {
@@ -181,6 +227,7 @@ export default function InPagePlayer() {
             // with the undocumented error 153 on some origins and profiles -
             // intermittent enough to look like "this one video is broken".
             origin: window.location.origin,
+            ...(start > 0 ? { start } : {}),
           },
           events: {
             onReady: (e) => {
@@ -194,6 +241,14 @@ export default function InPagePlayer() {
               const p = e.target;
               if (e.data === PLAYING) {
                 setNeedsGesture(false);
+                if (holdPaused.current > Date.now()) {
+                  // Our seek started a player the room has paused. See holdPaused.
+                  holdPaused.current = 0;
+                  consume('play');
+                  expect('pause');
+                  p.pauseVideo();
+                  return;
+                }
                 if (!consume('play')) {
                   broadcastEvent('PLAY', {
                     currentTime: p.getCurrentTime(),
@@ -212,6 +267,18 @@ export default function InPagePlayer() {
                 }
               }
             },
+            onPlaybackRateChange: (e) => {
+              if (cancelled) return;
+              if (consume('rate')) return;
+              // Host-only, like seeks: a viewer's own speed is theirs, and the
+              // drift correction would fight a viewer who changed the room's.
+              if (!amHostRef.current) return;
+              broadcastEvent('PLAYBACK_SPEED', {
+                rate: e.data,
+                videoId,
+                videoUrl: youTubeWatchUrl(videoId),
+              });
+            },
             onError: (e) => {
               if (!cancelled) setError(describePlayerError(e.data));
             },
@@ -227,6 +294,7 @@ export default function InPagePlayer() {
       setReady(false);
       setNeedsGesture(false);
       lastTick.current = null;
+      holdPaused.current = 0;
       pending.clear();
       if (gestureTimeout.current !== null) {
         window.clearTimeout(gestureTimeout.current);
@@ -239,7 +307,7 @@ export default function InPagePlayer() {
       }
       playerRef.current = null;
     };
-  }, [videoId, broadcastEvent, consume]);
+  }, [videoId, broadcastEvent, consume, expect]);
 
   // ─── Live position sampler ─────────────────────────────────────────────────
   // The host's heartbeat reads this instead of the once-a-second React state, so
@@ -280,13 +348,15 @@ export default function InPagePlayer() {
       }
 
       // The IFrame API has no seek event, so infer one: compare where playback
-      // actually is against where normal playback would have put it. Only the
-      // host publishes inferred seeks - the inference is not reliable enough to
-      // let an arbitrary viewer move the whole room, and a viewer that is behind
-      // is already being corrected by the heartbeat.
+      // actually is against where normal playback would have put it. A paused
+      // player is expected to stay put, so a seek while paused is caught too.
+      // Viewers publish theirs as well: broadcastEvent drops them in a room
+      // locked to the host, and otherwise "anyone can seek for everyone" is
+      // the room's own rule. Our corrective seeks are expected, so they are
+      // consumed here rather than mistaken for the user's.
       const prev = lastTick.current;
       const now = Date.now();
-      if (prev && amHostRef.current) {
+      if (prev) {
         const elapsed = (now - prev.at) / 1000;
         // A throttled/backgrounded tab produces a huge elapsed with no real
         // playback behind it. Resync the baseline instead of reading it as a seek.
@@ -324,6 +394,20 @@ export default function InPagePlayer() {
 
       const at = typeof payload.currentTime === 'number' ? payload.currentTime : null;
 
+      /**
+       * Seek as a correction rather than a user action. `roomPlaying` false
+       * keeps a player that has never started from starting - see holdPaused.
+       */
+      const seekQuietly = (to: number, roomPlaying: boolean) => {
+        const state = p.getPlayerState();
+        if (!roomPlaying && state !== PLAYING && state !== BUFFERING && state !== PAUSED) {
+          holdPaused.current = Date.now() + ECHO_TTL_MS;
+          expect('play');
+        }
+        expect('seek');
+        p.seekTo(to, true);
+      };
+
       /** Start playback and verify it actually started (mobile blocks autoplay). */
       const playAndVerify = () => {
         expect('play');
@@ -356,23 +440,40 @@ export default function InPagePlayer() {
             break;
           }
           case 'PAUSE': {
-            expect('pause');
-            p.pauseVideo();
-            if (at !== null) {
+            // Only expect a change that will happen. Pausing a paused player
+            // fires nothing, and the unclaimed expectation then swallowed the
+            // viewer's own next pause as if it were ours.
+            const state = p.getPlayerState();
+            if (state === PLAYING || state === BUFFERING) {
+              expect('pause');
+              p.pauseVideo();
+            }
+            if (at !== null && Math.abs(p.getCurrentTime() - at) > 0.25) {
               // Seeking a just-paused player can emit a transient PLAYING on
               // some clients; expecting a play here keeps that from being
               // rebroadcast as "someone pressed play" right after a pause.
               expect('play');
-              expect('seek');
-              p.seekTo(at, true);
+              seekQuietly(at, false);
             }
             break;
           }
           case 'SEEK': {
             const to = typeof payload.to === 'number' ? payload.to : null;
             if (to === null) break;
-            expect('seek');
-            p.seekTo(to, true);
+            // A seek says nothing about play state; a player that has not
+            // started yet is holding for the room's next PLAY or heartbeat.
+            seekQuietly(to, false);
+            break;
+          }
+          case 'PLAYBACK_SPEED': {
+            // Never applied before, so a host at 1.5x left every viewer at 1x,
+            // drifting a second behind every two and being seek-corrected on a
+            // loop. Skipped when already there: no change, no event, and the
+            // expectation would otherwise linger and eat a real one.
+            const rate = typeof payload.rate === 'number' ? payload.rate : null;
+            if (rate === null || rate <= 0 || p.getPlaybackRate() === rate) break;
+            expect('rate');
+            p.setPlaybackRate(rate);
             break;
           }
           case 'POSITION_UPDATE': {
@@ -398,8 +499,7 @@ export default function InPagePlayer() {
               now - lastCorrection.current > CORRECT_COOLDOWN_MS
             ) {
               lastCorrection.current = now;
-              expect('seek');
-              p.seekTo(at, true);
+              seekQuietly(at, hostPlaying);
             }
             break;
           }
@@ -419,11 +519,18 @@ export default function InPagePlayer() {
     e.preventDefault();
     const id = parseYouTubeId(urlInput);
     if (!id) {
-      setInputError('That doesn’t look like a YouTube link.');
+      setInputError(
+        isYouTubePlaylistOnly(urlInput)
+          ? 'Playlists can’t be played here. Open one video from it and paste that link.'
+          : 'That doesn’t look like a YouTube link.'
+      );
       return;
     }
     setInputError(null);
     setUrlInput('');
+    // The form only shows while no video is loaded, so this always lands on a
+    // fresh player and is consumed by it.
+    startAt.current = parseYouTubeStart(urlInput);
     setInPageVideo(id);
   };
 
@@ -432,6 +539,20 @@ export default function InPagePlayer() {
     expect('play');
     playerRef.current?.playVideo();
   };
+
+  // The host is on a file from their device - nothing this embed can show.
+  if (hostOnLocalFile) {
+    return (
+      <div className="px-4 sm:px-5 pt-2">
+        <div className="rounded-xl border border-border bg-card p-4">
+          <p className="text-xs text-muted-foreground">
+            The host is playing a video file from their device. Switch to “File on this device”
+            above and pick your own copy of it to watch along.
+          </p>
+        </div>
+      </div>
+    );
+  }
 
   // ─── Render ────────────────────────────────────────────────────────────────
 
@@ -538,7 +659,12 @@ export default function InPagePlayer() {
         {amHost && (
           <button
             type="button"
-            onClick={() => setInPageVideo(null)}
+            onClick={() => {
+              // Both in one batch: the room is taken off the video in the same
+              // render the player lets go of it, so nothing reloads it.
+              clearRoomVideo();
+              setInPageVideo(null);
+            }}
             className="text-xs text-muted-foreground hover:text-foreground transition-colors shrink-0"
           >
             Change video

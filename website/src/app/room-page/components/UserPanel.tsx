@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Users, Crown } from 'lucide-react';
 import { useRoom } from '@/context/RoomContext';
 import RoleBadge from '@/components/ui/RoleBadge';
@@ -11,7 +11,28 @@ import { relativeTime } from '@/utils/time';
 const CONFIRM_TIMEOUT_MS = 4000;
 
 export default function UsersPanel() {
-  const { users, amHost, hostId, transferHost } = useRoom();
+  const { users, amHost, hostId, transferHost, currentUser } = useRoom();
+
+  // Names are not unique on their own: the join form turns away a name that is
+  // already taken, but two people joining at the same moment both pass that
+  // check. A short tag from the userId tells such a pair apart, so "Make host"
+  // is never a guess between two identical rows.
+  const tags = useMemo(() => {
+    const counts = new Map<string, number>();
+    users.forEach((u) => {
+      const key = u.username.trim().toLowerCase();
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    });
+    const result = new Map<string, string>();
+    users.forEach((u) => {
+      if ((counts.get(u.username.trim().toLowerCase()) ?? 0) < 2) return;
+      result.set(
+        u.userId,
+        u.userId === currentUser?.userId ? 'you' : `#${u.userId.replace(/-/g, '').slice(0, 4)}`
+      );
+    });
+    return result;
+  }, [users, currentUser?.userId]);
 
   // Handing over the host role can't be undone by the person giving it away -
   // the new host has to hand it back - so the button arms before it fires.
@@ -70,6 +91,11 @@ export default function UsersPanel() {
                   <div className="min-w-0">
                     <p className="text-sm font-semibold text-foreground truncate">
                       {user?.username}
+                      {tags.has(user.userId) && (
+                        <span className="ml-1.5 text-[10px] font-mono-data font-medium text-muted-foreground">
+                          {tags.get(user.userId)}
+                        </span>
+                      )}
                     </p>
                     <p className="text-[10px] text-muted-foreground">
                       {user?.connected ? 'Active now' : relativeTime(user?.lastSeen)}
@@ -78,8 +104,10 @@ export default function UsersPanel() {
                 </div>
 
                 <div className="flex items-center gap-2 shrink-0">
-                  {/* Only the host sees this, and only against other people. */}
-                  {amHost && user?.userId !== hostId && (
+                  {/* Only the host sees this, and only against other people who
+                      are actually here - handing the room to someone who has
+                      dropped leaves it with a host nobody can reach. */}
+                  {amHost && user?.userId !== hostId && user?.connected && (
                     <button
                       type="button"
                       onClick={() => {
@@ -90,7 +118,7 @@ export default function UsersPanel() {
                           setPendingId(user.userId);
                         }
                       }}
-                      title={`Make ${user?.username} the host`}
+                      title={`Make ${user.username}${tags.has(user.userId) ? ` (${tags.get(user.userId)})` : ''} the host`}
                       className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold transition-colors ${
                         pendingId === user.userId
                           ? 'border-[var(--status-host)] bg-[var(--status-host-bg)] text-[var(--status-host)]'

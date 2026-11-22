@@ -34,6 +34,11 @@ Create `website/.env.local`:
 NEXT_PUBLIC_SUPABASE_URL=https://<project-ref>.supabase.co
 NEXT_PUBLIC_SUPABASE_ANON_KEY=<anon-key>
 
+# Free-tier projects are paused after ~7 idle days and eventually deleted.
+# Run supabase/keepalive.sql once in the SQL Editor of every new project; the
+# Netlify scheduled function netlify/functions/supabase-keepalive.mts then
+# queries it daily so the project never goes idle.
+
 # Strongly recommended - a TURN relay for video calls.
 #
 # STUN alone cannot get through symmetric NAT, which is what essentially every

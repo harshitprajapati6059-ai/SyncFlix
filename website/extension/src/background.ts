@@ -11,9 +11,19 @@
  * revives, content scripts reconnect their ports (they retry on disconnect) and
  * re-announce their state, so the registry rebuilds itself losslessly.
  *
- * The one exception is the room identity: it has to outlive both the worker
- * *and* the room tab, because opening the sidebar from a streaming page is the
- * whole point of it - so that alone is mirrored into chrome.storage.local.
+ * The exceptions are what has to outlive both the worker *and* the room tab:
+ * the room identity (opening the sidebar from a streaming page is the whole
+ * point of it), watch mode, and the dev sites the user has allowed - those are
+ * mirrored into chrome.storage.local.
+ *
+ * ─── Trust ──────────────────────────────────────────────────────────────────
+ * The bridge is injected into every *.netlify.app and dev-tunnel page, which is
+ * to say pages anyone can publish. So a port's origin decides what it gets: a
+ * SyncFlix origin (TRUSTED_SITE_ORIGINS, or one the user allowed in the popup)
+ * is routed normally; anything else is answered with a blank state and its
+ * messages are dropped. A companion port additionally has to be a frame inside
+ * a streaming tab our sidebar host runs in, on the room's own origin - so a
+ * random page framing the site can't pose as the docked panel.
  */
 
 import {
@@ -21,17 +31,24 @@ import {
   COMPANION_PORT,
   PLAYER_PORT,
   SIDEBAR_PORT,
+  TRUSTED_SITE_ORIGINS,
+  isSyncEnvelope,
   type CallHandoff,
   type ExtensionStatePayload,
+  type PopupRequest,
+  type PopupStatePayload,
   type PortMessage,
   type RoomInfo,
 } from './messages';
+import { isStreamingUrl } from './adapters/index';
 
 interface PlayerEntry {
   port: chrome.runtime.Port;
   platform: string | null;
   videoId: string | null;
   videoUrl: string | null;
+  /** Order in which this tab last went from "no video" to "attached". */
+  attachedSeq: number;
 }
 
 /**
@@ -50,15 +67,21 @@ const companionPorts = new Map<FrameKey, chrome.runtime.Port>(); // docked sideb
 const sidebarPorts = new Map<number, chrome.runtime.Port>(); // tabId → sidebar host script
 const playerPorts = new Map<number, PlayerEntry>();
 let activePlayerTab: number | null = null;
+let attachCounter = 0;
 // The room host's video URL, reported down by a bridge tab. In-memory like the
 // rest - the page re-sends it on every extension-state change, so a revived
 // worker re-learns it within one state round-trip.
 let hostVideoUrl: string | null = null;
 
-// ─── Room identity ──────────────────────────────────────────────────────────
+// ─── Persisted state ────────────────────────────────────────────────────────
 
 const ROOM_INFO_KEY = 'syncflix_room_info';
+const ROOM_SEEN_KEY = 'syncflix_room_seen_at';
 const WATCH_MODE_KEY = 'syncflix_watch_mode_since';
+const WATCH_TAB_KEY = 'syncflix_watch_tab';
+const APPROVED_ORIGINS_KEY = 'syncflix_approved_origins';
+/** chrome.storage.session: which tab was routing playback when we were suspended. */
+const ACTIVE_TAB_KEY = 'syncflix_active_player_tab';
 
 /**
  * How long "watch mode is on" outlives the tab it was turned on in.
@@ -71,37 +94,170 @@ const WATCH_MODE_KEY = 'syncflix_watch_mode_since';
  */
 const WATCH_MODE_TTL_MS = 12 * 60 * 60 * 1000;
 
+/**
+ * How long a room stays on offer (the launcher pill on every streaming page)
+ * after the last time any room surface was open. Without a limit, a room from
+ * last week kept its "Watch together" pill on every YouTube page for good.
+ */
+const ROOM_TTL_MS = 12 * 60 * 60 * 1000;
+/** Refreshing the "room last seen" stamp more often than this is pointless writes. */
+const ROOM_SEEN_WRITE_MS = 60 * 1000;
+
+/**
+ * After a restart every player tab re-attaches at once, in whatever order its
+ * reconnect timer fires. For this long the tab that was routing before the
+ * restart is preferred, so a background tab can't win that race.
+ */
+const RESTORE_PREFERENCE_MS = 5000;
+
 let roomInfo: RoomInfo | null = null;
+let roomSeenAt = 0;
+let roomSeenWrittenAt = 0;
 /** When watch mode was last turned on, or 0 when it's off. */
 let watchModeSince = 0;
+/** The tab watch mode belongs to. Closing that tab ends watch mode. */
+let watchTabId: number | null = null;
+let approvedOrigins = new Set<string>();
+/** Untrusted origins that have a room page open right now, for the popup to offer. */
+const pendingOrigins = new Set<string>();
+let restoredActiveTab: number | null = null;
+let restoredUntil = 0;
+
+/**
+ * Everything that reads persisted state waits on this. Port messages are
+ * chained on it in arrival order, so a worker woken *by* a message still sees
+ * the stored room and the allowed origins before it acts on that message.
+ */
+const ready: Promise<void> = Promise.all([
+  chrome.storage.local.get([
+    ROOM_INFO_KEY,
+    ROOM_SEEN_KEY,
+    WATCH_MODE_KEY,
+    WATCH_TAB_KEY,
+    APPROVED_ORIGINS_KEY,
+  ]),
+  chrome.storage.session.get(ACTIVE_TAB_KEY).catch(() => ({}) as Record<string, unknown>),
+])
+  .then(([stored, session]) => {
+    const savedSince = Number(stored?.[WATCH_MODE_KEY]);
+    if (Number.isFinite(savedSince)) watchModeSince = savedSince;
+    const savedTab = Number(stored?.[WATCH_TAB_KEY]);
+    watchTabId = Number.isInteger(savedTab) && savedTab >= 0 ? savedTab : null;
+
+    const saved = stored?.[ROOM_INFO_KEY] as RoomInfo | undefined;
+    if (saved) roomInfo = saved;
+    const seen = Number(stored?.[ROOM_SEEN_KEY]);
+    // A room stored before the stamp existed counts as seen just now, once.
+    roomSeenAt = Number.isFinite(seen) && seen > 0 ? seen : Date.now();
+
+    const approved = stored?.[APPROVED_ORIGINS_KEY];
+    if (Array.isArray(approved)) {
+      approvedOrigins = new Set(approved.filter((o): o is string => typeof o === 'string'));
+    }
+
+    const active = Number((session as Record<string, unknown>)?.[ACTIVE_TAB_KEY]);
+    if (Number.isInteger(active) && active >= 0) {
+      restoredActiveTab = active;
+      restoredUntil = Date.now() + RESTORE_PREFERENCE_MS;
+    }
+  })
+  .catch(() => undefined);
+
+// ─── Trust ──────────────────────────────────────────────────────────────────
+
+function originOf(port: chrome.runtime.Port): string {
+  return port.sender?.origin ?? '';
+}
+
+function isTrustedOrigin(origin: string): boolean {
+  return TRUSTED_SITE_ORIGINS.includes(origin) || approvedOrigins.has(origin);
+}
+
+/** A room tab on a SyncFlix origin, i.e. one we route for. */
+function isTrustedBridge(port: chrome.runtime.Port): boolean {
+  return port.sender?.frameId === 0 && isTrustedOrigin(originOf(port));
+}
+
+/**
+ * The docked panel, really docked: a subframe of a streaming tab our sidebar
+ * host is running in, served from the origin of the room it was opened for.
+ *
+ * Checked on use rather than once on connect, because after a worker restart
+ * the companion and its tab's sidebar host reconnect in either order.
+ */
+function isLiveCompanion(port: chrome.runtime.Port): boolean {
+  const tabId = port.sender?.tab?.id;
+  if (tabId === undefined || !port.sender?.frameId) return false;
+  if (!sidebarPorts.has(tabId)) return false;
+  const origin = originOf(port);
+  return roomInfo !== null && roomInfo.origin === origin && isTrustedOrigin(origin);
+}
+
+function liveCompanionTabs(): number[] {
+  const tabs: number[] = [];
+  companionPorts.forEach((port) => {
+    if (isLiveCompanion(port)) tabs.push(port.sender!.tab!.id!);
+  });
+  return tabs;
+}
+
+function approveOrigin(origin: string): void {
+  if (!pendingOrigins.has(origin)) return; // only what actually asked
+  pendingOrigins.delete(origin);
+  approvedOrigins.add(origin);
+  void chrome.storage.local.set({ [APPROVED_ORIGINS_KEY]: [...approvedOrigins] });
+  broadcastState();
+}
+
+/** Drop an origin from the popup's list once none of its room pages is open. */
+function prunePending(origin: string): void {
+  for (const port of bridgePorts.values()) if (originOf(port) === origin) return;
+  pendingOrigins.delete(origin);
+}
+
+// ─── Room identity ──────────────────────────────────────────────────────────
 
 function watchModeOn(): boolean {
   return watchModeSince > 0 && Date.now() - watchModeSince < WATCH_MODE_TTL_MS;
 }
 
-function setWatchMode(on: boolean): void {
+function setWatchMode(on: boolean, tabId: number | null = null): void {
   watchModeSince = on ? Date.now() : 0;
-  void chrome.storage.local.set({ [WATCH_MODE_KEY]: watchModeSince });
+  watchTabId = on ? tabId : null;
+  void chrome.storage.local.set({ [WATCH_MODE_KEY]: watchModeSince, [WATCH_TAB_KEY]: watchTabId });
 }
 
-/**
- * Re-read the persisted state on wake-up. Everything below tolerates a null
- * roomInfo, so nothing has to wait on this - it just fills in a moment later
- * and the next state broadcast carries it.
- */
-void chrome.storage.local.get([ROOM_INFO_KEY, WATCH_MODE_KEY]).then((stored) => {
-  const savedSince = Number(stored?.[WATCH_MODE_KEY]);
-  if (Number.isFinite(savedSince) && !watchModeSince) watchModeSince = savedSince;
+/** True while some room surface (room tab or docked panel) is open. */
+function roomSurfaceOpen(): boolean {
+  for (const port of bridgePorts.values()) if (isTrustedBridge(port)) return true;
+  return liveCompanionTabs().length > 0;
+}
 
-  const saved = stored?.[ROOM_INFO_KEY] as RoomInfo | undefined;
-  if (saved && !roomInfo) {
-    roomInfo = saved;
-    broadcastState();
-    pushRoomInfoToSidebars();
-    // A page that loaded while we were suspended is waiting on exactly this.
-    if (watchModeOn()) sidebarPorts.forEach(redock);
-  }
-});
+/** The room to offer, or null once it has gone stale (see ROOM_TTL_MS). */
+function knownRoom(): RoomInfo | null {
+  if (!roomInfo) return null;
+  if (roomSurfaceOpen() || Date.now() - roomSeenAt < ROOM_TTL_MS) return roomInfo;
+  return null;
+}
+
+function touchRoomSeen(): void {
+  roomSeenAt = Date.now();
+  if (roomSeenAt - roomSeenWrittenAt < ROOM_SEEN_WRITE_MS) return;
+  roomSeenWrittenAt = roomSeenAt;
+  void chrome.storage.local.set({ [ROOM_SEEN_KEY]: roomSeenAt });
+}
+
+/** Shape-check a page's ROOM_INFO. The origin is the port's, never the page's word. */
+function parseRoomInfo(value: unknown, origin: string): RoomInfo | null {
+  if (!value || typeof value !== 'object') return null;
+  const v = value as Partial<RoomInfo>;
+  const ok = (s: unknown, max: number): s is string =>
+    typeof s === 'string' && s.length > 0 && s.length <= max;
+  if (!ok(v.code, 64) || !ok(v.userId, 128)) return null;
+  if (v.role !== 'host' && v.role !== 'viewer') return null;
+  const username = typeof v.username === 'string' ? v.username.slice(0, 64) : '';
+  return { code: v.code, userId: v.userId, username, role: v.role, origin };
+}
 
 /**
  * True when some *other* tab is already holding the room.
@@ -112,10 +268,7 @@ void chrome.storage.local.get([ROOM_INFO_KEY, WATCH_MODE_KEY]).then((stored) => 
  * launcher pill and leave the user out of the room they were just in.
  */
 function hasCompanionOutside(tabId: number): boolean {
-  for (const key of companionPorts.keys()) {
-    if (Number(key.split(':')[0]) !== tabId) return true;
-  }
-  return false;
+  return liveCompanionTabs().some((id) => id !== tabId);
 }
 
 /**
@@ -129,12 +282,16 @@ function hasCompanionOutside(tabId: number): boolean {
  */
 function redock(port: chrome.runtime.Port): void {
   const tabId = port.sender?.tab?.id;
-  if (!roomInfo || !watchModeOn() || tabId === undefined) return;
+  const room = knownRoom();
+  if (!room || !watchModeOn() || tabId === undefined) return;
   if (hasCompanionOutside(tabId)) return;
-  port.postMessage({ type: 'OPEN_SIDEBAR', payload: roomInfo } satisfies PortMessage);
+  // A restored session gives tabs new ids; watch mode follows the page it lands on.
+  if (watchTabId !== tabId) setWatchMode(true, tabId);
+  port.postMessage({ type: 'OPEN_SIDEBAR', payload: room } satisfies PortMessage);
 }
 
 function setRoomInfo(next: RoomInfo): void {
+  touchRoomSeen();
   const same =
     roomInfo !== null &&
     roomInfo.code === next.code &&
@@ -150,10 +307,21 @@ function setRoomInfo(next: RoomInfo): void {
   pushRoomInfoToSidebars();
 }
 
+/** The user left the room: stop offering it anywhere, and take the panel down. */
+function forgetRoom(): void {
+  roomInfo = null;
+  void chrome.storage.local.remove([ROOM_INFO_KEY, ROOM_SEEN_KEY]);
+  setWatchMode(false);
+  const msg: PortMessage = { type: 'FORGET_ROOM' };
+  sidebarPorts.forEach((port) => port.postMessage(msg));
+  broadcastState();
+}
+
 /** Keeps every streaming page's launcher in step with what room we know about. */
 function pushRoomInfoToSidebars(): void {
-  if (!roomInfo) return;
-  const msg: PortMessage = { type: 'ROOM_INFO', payload: roomInfo };
+  const room = knownRoom();
+  if (!room) return;
+  const msg: PortMessage = { type: 'ROOM_INFO', payload: room };
   sidebarPorts.forEach((port) => port.postMessage(msg));
 }
 
@@ -161,34 +329,94 @@ function pushRoomInfoToSidebars(): void {
 
 function currentState(): ExtensionStatePayload {
   const active = activePlayerTab !== null ? playerPorts.get(activePlayerTab) : undefined;
+  let roomTabs = liveCompanionTabs().length;
+  bridgePorts.forEach((port) => {
+    if (isTrustedBridge(port)) roomTabs += 1;
+  });
   return {
     status: active?.platform ? 'connected' : 'waiting',
     platform: active?.platform ?? null,
     version: chrome.runtime.getManifest().version,
-    roomTabs: bridgePorts.size,
+    roomTabs,
     playerTabs: playerPorts.size,
     videoId: active?.videoId ?? null,
     videoUrl: active?.videoUrl ?? null,
     hostVideoUrl,
-    roomKnown: roomInfo !== null,
+    roomKnown: knownRoom() !== null,
     sidebarAvailable: sidebarPorts.size > 0,
-    sidebarActive: companionPorts.size > 0,
+    sidebarActive: liveCompanionTabs().length > 0,
   };
+}
+
+/** What an unvetted page is told: that the extension exists, and nothing else. */
+function blankState(needsApproval: boolean): ExtensionStatePayload {
+  return {
+    status: 'waiting',
+    platform: null,
+    version: chrome.runtime.getManifest().version,
+    roomTabs: 0,
+    playerTabs: 0,
+    videoId: null,
+    videoUrl: null,
+    hostVideoUrl: null,
+    roomKnown: false,
+    sidebarAvailable: false,
+    sidebarActive: false,
+    needsApproval,
+  };
+}
+
+/** A page-side port may act, and be told things, only once it is vetted. */
+function isVetted(port: chrome.runtime.Port): boolean {
+  return port.name === BRIDGE_PORT ? isTrustedBridge(port) : isLiveCompanion(port);
+}
+
+function stateFor(port: chrome.runtime.Port): ExtensionStatePayload {
+  if (isVetted(port)) return currentState();
+  return blankState(!isTrustedOrigin(originOf(port)));
 }
 
 /** Every page-side surface hears about state: room tabs and sidebar frames alike. */
 function broadcastState(): void {
-  const msg: PortMessage = { type: 'EXTENSION_STATE', payload: currentState() };
-  bridgePorts.forEach((port) => port.postMessage(msg));
-  companionPorts.forEach((port) => port.postMessage(msg));
+  bridgePorts.forEach((port) =>
+    port.postMessage({ type: 'EXTENSION_STATE', payload: stateFor(port) } satisfies PortMessage)
+  );
+  companionPorts.forEach((port) =>
+    port.postMessage({ type: 'EXTENSION_STATE', payload: stateFor(port) } satisfies PortMessage)
+  );
 }
 
-/** Most recently attached player wins; fall back to any other attached tab. */
-function pickAttachedPlayerTab(): number | null {
-  for (const [tabId, entry] of playerPorts) {
-    if (entry.platform) return tabId;
+/**
+ * Which player tab the room drives.
+ *
+ * The tab the room is docked into, if it has a video - that is the one you are
+ * watching. Otherwise the tab that most recently *started* showing a video:
+ * only the first attach counts, so a background tab moving on to its next
+ * autoplay video can't take the room away from the one in front of you.
+ */
+function pickActivePlayer(): number | null {
+  for (const tabId of liveCompanionTabs()) {
+    if (playerPorts.get(tabId)?.platform) return tabId;
   }
-  return null;
+  if (restoredActiveTab !== null && Date.now() < restoredUntil) {
+    if (playerPorts.get(restoredActiveTab)?.platform) return restoredActiveTab;
+  }
+  let best: number | null = null;
+  let bestSeq = -1;
+  playerPorts.forEach((entry, tabId) => {
+    if (entry.platform && entry.attachedSeq > bestSeq) {
+      best = tabId;
+      bestSeq = entry.attachedSeq;
+    }
+  });
+  return best;
+}
+
+function refreshActivePlayer(): void {
+  const next = pickActivePlayer();
+  if (next === activePlayerTab) return;
+  activePlayerTab = next;
+  void chrome.storage.session.set({ [ACTIVE_TAB_KEY]: next }).catch(() => undefined);
 }
 
 // ─── Docking the sidebar ────────────────────────────────────────────────────
@@ -215,9 +443,10 @@ function pickSidebarTab(): number | null {
  */
 async function openSidebar(call?: CallHandoff): Promise<boolean> {
   const tabId = pickSidebarTab();
-  if (tabId === null || !roomInfo) return false;
+  const room = knownRoom();
+  if (tabId === null || !room) return false;
 
-  setWatchMode(true);
+  setWatchMode(true, tabId);
   // At most one panel holds the room. Asking for it here is deliberate, so any
   // other tab's panel gives way rather than the request being refused.
   sidebarPorts.forEach((port, id) => {
@@ -228,7 +457,7 @@ async function openSidebar(call?: CallHandoff): Promise<boolean> {
   // should act on. See CallHandoff.
   sidebarPorts
     .get(tabId)
-    ?.postMessage({ type: 'OPEN_SIDEBAR', payload: roomInfo, call } satisfies PortMessage);
+    ?.postMessage({ type: 'OPEN_SIDEBAR', payload: room, call } satisfies PortMessage);
 
   try {
     const tab = await chrome.tabs.update(tabId, { active: true });
@@ -247,120 +476,198 @@ function closeSidebars(): void {
   sidebarPorts.forEach((port) => port.postMessage(msg));
 }
 
+// Closing the docked tab is leaving watch mode, not navigating within it - left
+// on, the next Netflix tab opened today would pull the room into itself.
+chrome.tabs.onRemoved.addListener((tabId) => {
+  void ready.then(() => {
+    if (watchTabId === tabId) setWatchMode(false);
+  });
+});
+
 // ─── Connections ────────────────────────────────────────────────────────────
+
+function onPagePortMessage(port: chrome.runtime.Port, msg: PortMessage): void {
+  if (msg.type === 'GET_STATE') {
+    port.postMessage({ type: 'EXTENSION_STATE', payload: stateFor(port) } satisfies PortMessage);
+    return;
+  }
+  // Nothing below is accepted from a page we haven't vetted.
+  if (!isVetted(port)) return;
+
+  if (msg.type === 'SYNC_EVENT') {
+    if (!isSyncEnvelope(msg.payload)) return;
+    const target = activePlayerTab !== null ? playerPorts.get(activePlayerTab) : undefined;
+    if (!target) {
+      // No attached video tab - the event has nowhere to go. This used to be
+      // a silent drop, which is indistinguishable from "sync is broken" when
+      // debugging a second machine. Tell the page so the UI can say so.
+      console.warn('[SyncFlix] dropped %s: no attached player tab', msg.payload.event);
+      port.postMessage({ type: 'EXTENSION_STATE', payload: currentState() } satisfies PortMessage);
+      return;
+    }
+    target.port.postMessage({ type: 'SYNC_EVENT', payload: msg.payload } satisfies PortMessage);
+  } else if (msg.type === 'HOST_VIDEO') {
+    // Becomes a link the popup opens in a new tab, so only a real video page
+    // on a platform we support is taken - never chrome://, file:, javascript:.
+    const url = msg.payload?.url;
+    const next = isStreamingUrl(url) ? url : null;
+    if (hostVideoUrl !== next) {
+      hostVideoUrl = next;
+      broadcastState();
+    }
+  } else if (msg.type === 'ROOM_INFO') {
+    const info = parseRoomInfo(msg.payload, originOf(port));
+    if (info) setRoomInfo(info);
+  } else if (msg.type === 'OPEN_SIDEBAR') {
+    const call = msg.call
+      ? { camera: msg.call.camera === true, mic: msg.call.mic === true }
+      : undefined;
+    void openSidebar(call);
+  } else if (msg.type === 'CLOSE_SIDEBAR') {
+    closeSidebars();
+  } else if (msg.type === 'FORGET_ROOM') {
+    forgetRoom();
+  }
+}
 
 chrome.runtime.onConnect.addListener((port) => {
   const tabId = port.sender?.tab?.id;
   if (tabId === undefined) return;
+  // Only our own content scripts can connect (no externally_connectable), but
+  // say so explicitly rather than lean on the manifest staying that way.
+  if (port.sender?.id !== chrome.runtime.id) return;
 
   if (port.name === BRIDGE_PORT || port.name === COMPANION_PORT) {
     const registry = port.name === BRIDGE_PORT ? bridgePorts : companionPorts;
     const key = frameKey(port);
+    const origin = originOf(port);
     registry.set(key, port);
-    // A companion appearing (or leaving) is what tells the room tab to stand
-    // down (or come back), so both edges have to be announced.
-    if (port.name === COMPANION_PORT) broadcastState();
 
-    port.onMessage.addListener((msg: PortMessage) => {
-      if (msg.type === 'GET_STATE') {
-        port.postMessage({ type: 'EXTENSION_STATE', payload: currentState() } satisfies PortMessage);
-      } else if (msg.type === 'SYNC_EVENT') {
-        const target = activePlayerTab !== null ? playerPorts.get(activePlayerTab) : undefined;
-        if (!target) {
-          // No attached video tab - the event has nowhere to go. This used to be
-          // a silent drop, which is indistinguishable from "sync is broken" when
-          // debugging a second machine. Tell the page so the UI can say so.
-          console.warn('[SyncFlix] dropped %s: no attached player tab', msg.payload.event);
-          port.postMessage({
-            type: 'EXTENSION_STATE',
-            payload: currentState(),
-          } satisfies PortMessage);
-          return;
-        }
-        target.port.postMessage(msg);
-      } else if (msg.type === 'HOST_VIDEO') {
-        if (hostVideoUrl !== msg.payload.url) {
-          hostVideoUrl = msg.payload.url;
-          broadcastState();
-        }
-      } else if (msg.type === 'ROOM_INFO') {
-        setRoomInfo(msg.payload);
-      } else if (msg.type === 'OPEN_SIDEBAR') {
-        void openSidebar(msg.call);
-      } else if (msg.type === 'CLOSE_SIDEBAR') {
-        closeSidebars();
+    void ready.then(() => {
+      if (port.name === BRIDGE_PORT && !isTrustedOrigin(origin) && port.sender?.frameId === 0) {
+        pendingOrigins.add(origin);
+      }
+      // A companion appearing (or leaving) is what tells the room tab to stand
+      // down (or come back), so both edges have to be announced.
+      if (port.name === COMPANION_PORT) {
+        refreshActivePlayer();
+        broadcastState();
       }
     });
 
+    // Chained on `ready` in arrival order: a message that woke the worker must
+    // not be judged before the allowed origins and the room are loaded.
+    port.onMessage.addListener((msg: PortMessage) => {
+      void ready.then(() => onPagePortMessage(port, msg));
+    });
+
     port.onDisconnect.addListener(() => {
-      registry.delete(key);
-      if (port.name === COMPANION_PORT) broadcastState();
+      void ready.then(() => {
+        const wasSurface = isVetted(port);
+        if (registry.get(key) === port) registry.delete(key);
+        if (port.name === BRIDGE_PORT) prunePending(origin);
+        // The room was open until just now: its offer runs from here.
+        if (wasSurface) touchRoomSeen();
+        if (port.name === COMPANION_PORT) {
+          refreshActivePlayer();
+          broadcastState();
+        }
+      });
     });
     return;
   }
 
   if (port.name === SIDEBAR_PORT) {
     sidebarPorts.set(tabId, port);
-    // Tell it straight away what room it could open, so a page loaded after the
-    // room was joined still shows its launcher - and dock it outright if watch
-    // mode is on, which is how the sidebar survives a full page navigation.
-    if (roomInfo) {
-      port.postMessage({ type: 'ROOM_INFO', payload: roomInfo } satisfies PortMessage);
-      redock(port);
-    }
-    broadcastState();
+    void ready.then(() => {
+      // Tell it straight away what room it could open, so a page loaded after
+      // the room was joined still shows its launcher - and dock it outright if
+      // watch mode is on, which is how the sidebar survives a full page
+      // navigation.
+      const room = knownRoom();
+      if (room) {
+        port.postMessage({ type: 'ROOM_INFO', payload: room } satisfies PortMessage);
+        redock(port);
+      }
+      // A companion in this tab may only now count as live.
+      refreshActivePlayer();
+      broadcastState();
+    });
 
     port.onDisconnect.addListener(() => {
-      sidebarPorts.delete(tabId);
+      if (sidebarPorts.get(tabId) === port) sidebarPorts.delete(tabId);
+      refreshActivePlayer();
       broadcastState();
     });
     return;
   }
 
   if (port.name === PLAYER_PORT) {
-    playerPorts.set(tabId, { port, platform: null, videoId: null, videoUrl: null });
+    // Only the top frame runs the player script; a reload's new document
+    // replaces the old entry rather than sitting beside it.
+    playerPorts.set(tabId, { port, platform: null, videoId: null, videoUrl: null, attachedSeq: 0 });
 
     port.onMessage.addListener((msg: PortMessage) => {
       const entry = playerPorts.get(tabId);
-      if (!entry) return;
+      if (!entry || entry.port !== port) return;
 
       if (msg.type === 'ADAPTER_ATTACHED') {
+        if (!entry.platform) entry.attachedSeq = ++attachCounter;
         entry.platform = msg.payload.platform;
         entry.videoId = msg.payload.videoId;
         entry.videoUrl = msg.payload.videoUrl;
-        activePlayerTab = tabId; // most recent attach wins
+        refreshActivePlayer();
         broadcastState();
       } else if (msg.type === 'ADAPTER_LOST') {
         entry.platform = null;
         entry.videoId = null;
         entry.videoUrl = null;
-        if (activePlayerTab === tabId) activePlayerTab = pickAttachedPlayerTab();
+        refreshActivePlayer();
         broadcastState();
       } else if (msg.type === 'SYNC_EVENT') {
         if (tabId !== activePlayerTab) return; // ignore non-active video tabs
-        bridgePorts.forEach((bridge) => bridge.postMessage(msg));
-        companionPorts.forEach((companion) => companion.postMessage(msg));
+        if (!isSyncEnvelope(msg.payload)) return;
+        // Room pages only: an unvetted page must never learn what you watch.
+        bridgePorts.forEach((bridge) => {
+          if (isTrustedBridge(bridge)) bridge.postMessage(msg);
+        });
+        companionPorts.forEach((companion) => {
+          if (isLiveCompanion(companion)) companion.postMessage(msg);
+        });
       }
     });
 
     port.onDisconnect.addListener(() => {
+      if (playerPorts.get(tabId)?.port !== port) return; // already replaced by a reload
       playerPorts.delete(tabId);
-      if (activePlayerTab === tabId) {
-        activePlayerTab = pickAttachedPlayerTab();
-      }
+      refreshActivePlayer();
       broadcastState();
     });
   }
 });
 
-// One-shot messages, for contexts with no long-lived port (the popup).
-chrome.runtime.onMessage.addListener((msg: { type?: string }, _sender, sendResponse) => {
+// One-shot messages, for contexts with no long-lived port (the popup only:
+// content scripts always carry a tab, the popup never does).
+chrome.runtime.onMessage.addListener((msg: PopupRequest, sender, sendResponse) => {
+  if (sender.id !== chrome.runtime.id || sender.tab) return;
   if (msg?.type === 'GET_STATE') {
-    sendResponse(currentState());
-    return;
+    void ready.then(() =>
+      sendResponse({
+        ...currentState(),
+        pendingOrigins: [...pendingOrigins],
+      } satisfies PopupStatePayload)
+    );
+    return true; // response is async
   }
   if (msg?.type === 'OPEN_SIDEBAR') {
-    void openSidebar().then((ok) => sendResponse({ ok }));
-    return true; // response is async
+    void ready.then(() => openSidebar()).then((ok) => sendResponse({ ok }));
+    return true;
+  }
+  if (msg?.type === 'APPROVE_ORIGIN' && typeof msg.origin === 'string') {
+    void ready.then(() => {
+      approveOrigin(msg.origin);
+      sendResponse({ ok: true });
+    });
+    return true;
   }
 });

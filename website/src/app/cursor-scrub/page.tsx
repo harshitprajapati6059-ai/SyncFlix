@@ -15,9 +15,7 @@ const CHIP =
   'rounded border border-white/15 px-1.5 py-0.5 text-[10px] text-white/60 hover:border-white/40 hover:text-white';
 
 export default function CursorScrubPage() {
-  const [source, setSource] = React.useState<string | File | null>(
-    '/videos/cursor-scrub-hero.mp4'
-  );
+  const [source, setSource] = React.useState<string | File | null>('/videos/cursor-scrub-hero.mp4');
   const [urlInput, setUrlInput] = React.useState('/videos/cursor-scrub-hero.mp4');
   const [mode, setMode] = React.useState<ScrubMode>('auto');
   const [axis, setAxis] = React.useState<ScrubAxis>('horizontal');

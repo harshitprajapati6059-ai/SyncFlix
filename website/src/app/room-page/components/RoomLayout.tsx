@@ -20,11 +20,13 @@ import ChatPanel from './ChatPanel';
 import ExtensionPanel from './ExtensionPanel';
 import WatchModePanel from './WatchModePanel';
 import InPagePlayer from './InPagePlayer';
+import LocalFilePlayer from './LocalFilePlayer';
 import VideoCallPanel from './VideoCallPanel';
 import { usePiP } from './VideoCallPiP';
 import { useRoom } from '@/context/RoomContext';
 import { useChatNotifications } from '@/hooks/useChatNotifications';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
+import { isLocalVideoId } from '@/services/localMedia';
 
 type Tab = 'playback' | 'users' | 'chat' | 'events' | 'video';
 type RightTab = Exclude<Tab, 'playback'>;
@@ -82,10 +84,36 @@ export default function RoomLayout() {
   // slot, so it stays closed until someone asks for it rather than being the
   // default surface for every mobile visitor.
   const [watchHereOpen, setWatchHereOpen] = useState(false);
+  /**
+   * Which in-page source the user picked.
+   *
+   * Held here rather than in RoomContext because it is a preference about this
+   * screen, not part of the room's shared state: two people in the same room
+   * can perfectly well be on different sources - one streaming a YouTube link,
+   * another playing their own file - and the sync engine does not care which.
+   */
+  const [watchSource, setWatchSource] = useState<'youtube' | 'local'>('youtube');
   // The call taking over the whole room area, for when the point of the session
   // is the call rather than the video being watched alongside it.
   const [callMaximized, setCallMaximized] = useState(false);
   const { extensionState, hostVideo, videoCallState } = useRoom();
+
+  // A viewer's source follows the host's. Each source can only ever play what
+  // it was built for, so a viewer left on the other one sees nothing at all
+  // and has to work out for themselves which switch to flip. Keyed on the
+  // host's *kind* of source changing, so a viewer who deliberately picks the
+  // other one is not dragged back on every heartbeat. The host follows it too:
+  // only their own player ever changes it, except straight after a reload,
+  // when the room's source is learned from the room and is the one to open on.
+  const hostSource: 'youtube' | 'local' | null = hostVideo.videoId
+    ? isLocalVideoId(hostVideo.videoId)
+      ? 'local'
+      : 'youtube'
+    : null;
+  useEffect(() => {
+    if (!hostSource) return;
+    setWatchSource(hostSource);
+  }, [hostSource]);
 
   // Hanging up leaves nothing to be maximised into.
   useEffect(() => {
@@ -292,7 +320,7 @@ export default function RoomLayout() {
                         ? 'Playing inside this room. Close it to watch elsewhere.'
                         : hostIsPlaying
                           ? 'A video is playing in this room. Open the player to join in.'
-                          : 'Play a YouTube link right here, no extension needed.'}
+                          : 'Play a YouTube link or a file from your device, no extension needed.'}
                     </span>
                   </span>
                   {!watchHereOpen && hostIsPlaying && (
@@ -308,7 +336,46 @@ export default function RoomLayout() {
             )}
 
             <WatchModePanel />
-            {showInPagePlayer && <InPagePlayer />}
+            {showInPagePlayer && (
+              <>
+                {/* Source switch. Two equal choices, so a segmented control
+                    rather than a menu - and it stays out of the way once the
+                    player below it is holding something. */}
+                <div className="px-4 sm:px-5 pt-3">
+                  <div
+                    role="group"
+                    aria-label="Where to play from"
+                    className="flex p-1 gap-1 rounded-xl border border-border bg-card"
+                  >
+                    {[
+                      { id: 'youtube' as const, label: 'YouTube link' },
+                      { id: 'local' as const, label: 'File on this device' },
+                    ].map((option) => (
+                      // Toggle buttons rather than ARIA tabs: a tablist promises
+                      // arrow-key movement and a tabpanel, and this has neither.
+                      <button
+                        key={option.id}
+                        type="button"
+                        aria-pressed={watchSource === option.id}
+                        onClick={() => setWatchSource(option.id)}
+                        className={`flex-1 min-w-0 px-3 py-2 rounded-lg text-xs font-semibold truncate transition-colors ${
+                          watchSource === option.id
+                            ? 'bg-primary text-primary-foreground'
+                            : 'text-muted-foreground hover:text-foreground'
+                        }`}
+                      >
+                        {option.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Only ever one of them is mounted. Both claim the room's
+                    local playback clock, and two live players would fight over
+                    it - the position sampler is a single slot. */}
+                {watchSource === 'youtube' ? <InPagePlayer /> : <LocalFilePlayer />}
+              </>
+            )}
             <PlaybackPanel />
           </div>
 
@@ -368,8 +435,9 @@ export default function RoomLayout() {
       </div>
 
       {/* Phone tab bar. pad-b-safe sits under the row's own padding so the bar
-          keeps its height and merely clears the home indicator underneath. */}
-      <div className="md:hidden shrink-0 px-2 pb-2 pad-b-safe pad-x-safe">
+          keeps its height and merely clears the home indicator underneath.
+          data-phone-tabbar lifts toasts clear of it - see tailwind.css. */}
+      <div data-phone-tabbar className="md:hidden shrink-0 px-2 pb-2 pad-b-safe pad-x-safe">
         <SmoothTabs
           items={mobileTabs}
           value={tab}

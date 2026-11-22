@@ -64,8 +64,19 @@ export default function RootLayout({
       </head>
       <body className={geistSans.className} suppressHydrationWarning>
         {children}
+        {/* Mirrors document.hidden onto <html> so CSS can pause looping
+            animations in a background tab - see .pulse-dot. A plain script
+            rather than a component: it needs nothing from React and should
+            be in place before anything animates. */}
+        <script
+          dangerouslySetInnerHTML={{
+            __html: `(function(){var d=document,h=d.documentElement;function s(){h.toggleAttribute('data-page-hidden',d.hidden)}s();d.addEventListener('visibilitychange',s)})();`,
+          }}
+        />
         <Toaster
           position="bottom-right"
+          offset={{ bottom: 'var(--toast-offset-bottom)' }}
+          mobileOffset={{ bottom: 'var(--toast-mobile-offset-bottom)' }}
           toastOptions={{
             style: {
               background: 'var(--card)',

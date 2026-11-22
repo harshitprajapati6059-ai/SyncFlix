@@ -5,9 +5,50 @@
 
 import { gsap } from 'gsap';
 
-import type { ExtensionStatePayload } from './messages';
+import type { PopupRequest, PopupStatePayload } from './messages';
 
-function render(state: ExtensionStatePayload | undefined): void {
+/**
+ * Sites that loaded a room but aren't a known SyncFlix origin - a deploy
+ * preview, a dev tunnel, or someone else's page. Each is listed by origin with
+ * an explicit Allow: that is the only way such a site gets to drive playback.
+ */
+function renderPending(origins: string[]): void {
+  const row = document.getElementById('approveRow')!;
+  const list = document.getElementById('approveList')!;
+  list.replaceChildren();
+  row.style.display = origins.length > 0 ? '' : 'none';
+  for (const origin of origins) {
+    const item = document.createElement('div');
+    item.className = 'approve-item';
+    const name = document.createElement('code');
+    name.textContent = origin; // textContent: the origin is page-controlled text
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'open-btn';
+    btn.textContent = 'Allow';
+    btn.onclick = () => {
+      btn.disabled = true;
+      send({ type: 'APPROVE_ORIGIN', origin }, () => refresh());
+    };
+    item.append(name, btn);
+    list.append(item);
+  }
+}
+
+function send(msg: PopupRequest, done: (response: unknown) => void): void {
+  chrome.runtime.sendMessage(msg, (response: unknown) => {
+    // Read it so Chrome doesn't log "Unchecked runtime.lastError" when the
+    // worker had nothing to say (e.g. it was restarting).
+    void chrome.runtime.lastError;
+    done(response);
+  });
+}
+
+function refresh(): void {
+  send({ type: 'GET_STATE' }, (state) => render(state as PopupStatePayload | undefined));
+}
+
+function render(state: PopupStatePayload | undefined): void {
   const card = document.getElementById('statusCard')!;
   const status = document.getElementById('status')!;
   const platform = document.getElementById('platform')!;
@@ -41,10 +82,10 @@ function render(state: ExtensionStatePayload | undefined): void {
   const canDock = state.roomKnown && state.sidebarAvailable && !state.sidebarActive;
   sidebarRow.style.display = canDock ? '' : 'none';
   if (canDock) {
-    sidebarBtn.onclick = () => {
-      chrome.runtime.sendMessage({ type: 'OPEN_SIDEBAR' }, () => window.close());
-    };
+    sidebarBtn.onclick = () => send({ type: 'OPEN_SIDEBAR' }, () => window.close());
   }
+
+  renderPending(state.pendingOrigins ?? []);
 
   // "Open video" - jump this machine to the room host's video. Shown whenever
   // the page has reported one and we're not already watching it.
@@ -82,4 +123,4 @@ function intro(): void {
   });
 }
 
-chrome.runtime.sendMessage({ type: 'GET_STATE' }, render);
+refresh();

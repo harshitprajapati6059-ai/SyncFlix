@@ -7,7 +7,7 @@ import { toast } from 'sonner';
 import SyncLogo from '@/components/ui/SyncLogo';
 import { createRoom } from '@/services/roomService';
 import { generateUserId, generateUsername } from '@/utils/username';
-import { setSessionIdentity } from '@/utils/session';
+import { grantRoomEntry, setSessionIdentity } from '@/utils/session';
 
 export default function HomepageContent() {
   const router = useRouter();
@@ -58,6 +58,7 @@ export default function HomepageContent() {
       setSessionIdentity({ userId, username: name, role: 'host' });
 
       const room = await createRoom(userId);
+      grantRoomEntry(room.code, 'host');
 
       toast.success(`Room ${room.code} created`);
       router.push(`/room-page?code=${room.code}&role=host`);
@@ -111,6 +112,9 @@ export default function HomepageContent() {
               type="text"
               value={username}
               onChange={(e) => setUsername(e.target.value.slice(0, 20))}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing) void handleCreateRoom();
+              }}
               placeholder="Your name"
               maxLength={20}
               autoComplete="off"
@@ -122,6 +126,7 @@ export default function HomepageContent() {
               onClick={() => setUsername(generateUsername())}
               disabled={isCreating}
               title="Suggest another name"
+              aria-label="Suggest another name"
               className="absolute inset-y-0 right-2 flex items-center text-muted-foreground hover:text-primary transition-colors duration-150 disabled:opacity-40"
             >
               <RefreshCw size={14} />

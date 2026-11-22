@@ -15,6 +15,13 @@ export interface IceConfig {
   servers: RTCIceServer[];
   /** True when a TURN relay is among them. False means STUN only. */
   relay: boolean;
+  /**
+   * True when this is the local stand-in rather than an answer from the
+   * endpoint - an offline start, a timed-out fetch. The call manager asks again
+   * sooner when it is holding one of these, so a blip at page load doesn't
+   * leave a whole evening's call without its relay.
+   */
+  fallback?: boolean;
 }
 
 interface IceConfigResponse {
@@ -47,7 +54,7 @@ export function fallbackIceConfig(): IceConfig {
   ];
 
   const url = process.env.NEXT_PUBLIC_TURN_URL;
-  if (!url) return { servers, relay: false };
+  if (!url) return { servers, relay: false, fallback: true };
 
   servers.push({
     urls: url
@@ -57,7 +64,7 @@ export function fallbackIceConfig(): IceConfig {
     username: process.env.NEXT_PUBLIC_TURN_USERNAME,
     credential: process.env.NEXT_PUBLIC_TURN_CREDENTIAL,
   });
-  return { servers, relay: true };
+  return { servers, relay: true, fallback: true };
 }
 
 /** The endpoint answered this, and it stays good until `expiresAt`. */

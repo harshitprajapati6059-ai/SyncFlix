@@ -1,13 +1,34 @@
 'use client';
 
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { Puzzle, CheckCircle2, XCircle, Clock, Smartphone } from 'lucide-react';
 import { useRoom } from '@/context/RoomContext';
 import { useIsTouchDevice } from '@/hooks/useMediaQuery';
+import { fetchLatestExtensionVersion, isOlderVersion } from '@/services/extensionBridge';
 
 export default function ExtensionPanel() {
   const { extensionState } = useRoom();
   const isTouchDevice = useIsTouchDevice();
+
+  // An unpacked extension never updates itself, so an install from weeks ago
+  // quietly runs old sync code against a newer site. Compare against the
+  // version the site is offering and say so.
+  const [latestVersion, setLatestVersion] = useState<string | null>(null);
+  const installedVersion = extensionState?.version ?? null;
+  useEffect(() => {
+    if (!installedVersion) return;
+    let cancelled = false;
+    void fetchLatestExtensionVersion().then((v) => {
+      if (!cancelled) setLatestVersion(v);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [installedVersion]);
+  const outdated =
+    installedVersion !== null &&
+    latestVersion !== null &&
+    isOlderVersion(installedVersion, latestVersion);
 
   const statusConfig = {
     connected: {
@@ -69,10 +90,28 @@ export default function ExtensionPanel() {
         )}
       </div>
 
+      {outdated && (
+        <p className="mt-2 px-1 text-[11px] leading-relaxed text-[var(--status-warning)]">
+          Your extension (v{installedVersion}) is older than the current one (v{latestVersion}).{' '}
+          <a href="/downloads/syncflix-extension.zip" download className="underline font-semibold">
+            Download the update
+          </a>
+          , unzip it over your old SyncFlix folder, click the reload icon on the SyncFlix card in
+          chrome://extensions, then refresh this tab and your video tab.
+        </p>
+      )}
+
+      {extensionState?.needsApproval && (
+        <p className="mt-2 px-1 text-[11px] leading-relaxed text-[var(--status-warning)]">
+          Allow this site in the SyncFlix extension popup so it can sync your video.
+        </p>
+      )}
+
       {isTouchDevice && extensionState?.status !== 'connected' && (
         <p className="mt-2 px-1 text-[11px] leading-relaxed text-muted-foreground">
-          Mobile browsers can’t run extensions. Open “Watch here” above to play YouTube inside the
-          room. For Netflix and Prime Video, join from a computer with the extension installed.
+          Mobile browsers can’t run extensions. Open “Watch here” above to play a YouTube link or a
+          video file from this device. For Netflix and Prime Video, join from a computer with the
+          extension installed.
         </p>
       )}
     </div>

@@ -1,11 +1,14 @@
 'use client';
 
-import React, { Suspense, useEffect, useRef } from 'react';
+import React, { Suspense, useEffect, useRef, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { RoomProvider } from '@/context/RoomContext';
+import type { UserRole } from '@/types/room';
+import { getRoomEntry } from '@/utils/session';
 import RoomHeader from './RoomHeader';
 import RoomLayout from './RoomLayout';
-import RoomConnecting from './RoomConnecting';
+import RoomConnecting, { RoomUnreachable } from './RoomConnecting';
+import { isValidRoomCodeFormat, normalizeRoomCode } from '@/utils/roomCode';
 import RoomHandedOff from './RoomHandedOff';
 import VideoCallPiP from './VideoCallPiP';
 import CallAudio from './CallAudio';
@@ -14,10 +17,15 @@ import { useRoom } from '@/context/RoomContext';
 import { useExtensionSidebar } from '@/hooks/useExtensionSidebar';
 
 function RoomInner() {
-  const { connectionStatus } = useRoom();
+  const { connectionStatus, room } = useRoom();
 
   if (connectionStatus === 'connecting') {
     return <RoomConnecting />;
+  }
+  // Never reached the room at all. Rendering the room UI here showed an empty,
+  // dead room with a red dot and nothing to explain it.
+  if (connectionStatus === 'error') {
+    return <RoomUnreachable code={room?.code ?? ''} />;
   }
 
   return (
@@ -40,8 +48,35 @@ function RoomInner() {
 function RoomPageInner() {
   const searchParams = useSearchParams();
   const router = useRouter();
-  const code = searchParams?.get('code') ?? null;
-  const role = searchParams?.get('role') === 'host';
+  // The code names the channel, so it must be normalised exactly as the join
+  // form does it: a hand-typed or lower-cased URL ("ab12cd") otherwise opened a
+  // separate, empty room beside the real one. Anything that isn't a valid code
+  // goes back to the join form rather than conjuring a room out of it.
+  const rawCode = searchParams?.get('code') ?? '';
+  const normalized = normalizeRoomCode(rawCode);
+  const code = isValidRoomCodeFormat(normalized) ? normalized : null;
+
+  // Whether this tab may walk straight in, and as what. Deliberately not the
+  // URL's &role: anyone can type role=host, and a link opened cold should ask
+  // for a name and check the room exists before joining. See getRoomEntry.
+  // undefined until read - sessionStorage only exists after mount.
+  const [entry, setEntry] = useState<UserRole | null | undefined>(undefined);
+  useEffect(() => {
+    if (!code) return;
+    const check = () => {
+      const granted = getRoomEntry(code);
+      setEntry(granted);
+      if (!granted) router.replace(`/join-room?code=${encodeURIComponent(code)}`);
+    };
+    check();
+    // Back after leaving can restore this page from the back/forward cache,
+    // where no effect runs again; the entry it was mounted with is gone by then.
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) check();
+    };
+    window.addEventListener('pageshow', onPageShow);
+    return () => window.removeEventListener('pageshow', onPageShow);
+  }, [code, router]);
 
   // Read from outside the provider on purpose: handing the room to the docked
   // sidebar means unmounting the provider entirely, which a flag living inside
@@ -59,15 +94,25 @@ function RoomPageInner() {
   // No code → nothing to connect to. Send the user to the join flow instead of
   // silently dropping them into a hardcoded phantom room.
   useEffect(() => {
-    if (!code) router.replace('/join-room');
-  }, [code, router]);
+    if (!code) {
+      router.replace(rawCode ? `/join-room?code=${encodeURIComponent(normalized)}` : '/join-room');
+      return;
+    }
+    // Put the canonical spelling in the address bar, so the link people copy
+    // from it lands in the same room.
+    if (rawCode !== code && typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      url.searchParams.set('code', code);
+      window.history.replaceState(window.history.state, '', url.toString());
+    }
+  }, [code, rawCode, normalized, router]);
 
-  if (!code) return <RoomConnecting />;
+  if (!code || !entry) return <RoomConnecting />;
 
   if (sidebarActive) return <RoomHandedOff code={code} />;
 
   return (
-    <RoomProvider roomCode={code} isHost={role} handoffRef={handoffRef}>
+    <RoomProvider roomCode={code} isHost={entry === 'host'} handoffRef={handoffRef}>
       <RoomInner />
     </RoomProvider>
   );

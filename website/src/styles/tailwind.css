@@ -344,6 +344,20 @@
     animation: pulse-dot 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
   }
 
+  /* Several of these run for as long as a room is open, each costing a style
+     recalc per frame, and the room tab spends most of its life hidden behind
+     the video. data-page-hidden is kept in step with document.hidden by the
+     root layout. */
+  html[data-page-hidden] .pulse-dot {
+    animation-play-state: paused;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .pulse-dot {
+      animation: none;
+    }
+  }
+
   @keyframes pulse-dot {
     0%,
     100% {
@@ -500,5 +514,23 @@
   }
   .badge-info {
     @apply inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-[var(--status-info-bg)] text-[var(--status-info)] border;
+  }
+}
+
+/* Where toasts sit above the bottom edge, read by the Toaster in the root
+   layout. Below md the room has a tab bar pinned to the bottom of the screen,
+   and a toast in the usual place covered it - "Joining room" landed exactly on
+   the tabs someone was about to tap. Lifted by the bar's height there; every
+   other screen keeps sonner's own offsets. */
+:root {
+  --toast-offset-bottom: 32px;
+  --toast-mobile-offset-bottom: 16px;
+}
+
+@media (max-width: 767px) {
+  body:has([data-phone-tabbar]) {
+    /* The bar is ~70px plus the home-indicator inset it pads itself by. */
+    --toast-offset-bottom: calc(80px + env(safe-area-inset-bottom));
+    --toast-mobile-offset-bottom: calc(78px + env(safe-area-inset-bottom));
   }
 }

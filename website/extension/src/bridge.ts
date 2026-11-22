@@ -28,17 +28,44 @@ import {
   type RoomInfo,
   type WindowEnvelope,
 } from './messages';
+import { adapterForHost } from './adapters/index';
 
 const RECONNECT_DELAY_MS = 1000;
 
 /**
- * This script only ever runs on the SyncFlix site, so being framed at all means
- * we are the panel docked into a streaming page. The worker needs the two told
- * apart: a room tab stands down while the sidebar holds the room, and it can
- * only know to do that if the sidebar announces itself as something else.
+ * Being framed means we are the panel docked into a streaming page - or that
+ * some other site has framed the room, which is anyone's to do. The worker
+ * needs the two told apart: a room tab stands down while the sidebar holds the
+ * room, and it can only know to do that if the sidebar announces itself as
+ * something else.
  */
 const isCompanion = window.top !== window.self;
 const PORT_NAME = isCompanion ? COMPANION_PORT : BRIDGE_PORT;
+
+/**
+ * True for a frame the sidebar could have created: a direct child of a page on
+ * a platform we support. Anything else framing the room gets no bridge at all -
+ * otherwise any site could embed the room, receive the visitor's player events
+ * through it, and tell their room tab to stand down. (The worker re-checks this
+ * from its side; this just keeps such frames from even knocking.)
+ */
+function dockedInStreamingPage(): boolean {
+  const ancestors = window.location.ancestorOrigins;
+  if (!ancestors || ancestors.length !== 1) return false;
+  // Masked by a referrer policy. The sidebar sets one that keeps the origin
+  // (see ensureFrame), and the worker vets the frame regardless, so an opaque
+  // entry is not reason enough to break a real panel.
+  if (ancestors[0] === 'null') return true;
+  try {
+    const top = new URL(ancestors[0]);
+    return top.protocol === 'https:' && adapterForHost(top.hostname) !== undefined;
+  } catch {
+    return false;
+  }
+}
+
+const enabled = !isCompanion || dockedInStreamingPage();
+let approvalHinted = false;
 
 let port: chrome.runtime.Port | null = null;
 /** The last thing the worker told us, so a degraded notice can keep the parts of it that still hold. */
@@ -61,6 +88,14 @@ function connect(): void {
   port.onMessage.addListener((msg: PortMessage) => {
     if (msg.type === 'EXTENSION_STATE') {
       lastState = msg.payload;
+      if (msg.payload.needsApproval && !approvalHinted) {
+        approvalHinted = true;
+        console.info(
+          '[SyncFlix] %s is not a known SyncFlix site, so the extension is ignoring it. ' +
+            'If this is your own deployment or dev tunnel, click the SyncFlix toolbar icon and choose "Allow".',
+          window.location.origin
+        );
+      }
       postToPage('EXTENSION_STATE', msg.payload);
     } else if (msg.type === 'SYNC_EVENT') {
       postToPage('SYNC_EVENT', msg.payload);
@@ -85,13 +120,22 @@ function connect(): void {
       videoId: null,
       videoUrl: null,
     });
+    // An extension that was reloaded or updated leaves this script orphaned:
+    // chrome.runtime is gone and no reconnect can ever succeed. Chrome does not
+    // re-inject into open tabs, so only a page refresh brings sync back.
+    if (!chrome.runtime?.id) {
+      console.warn(
+        '[SyncFlix] The extension was reloaded or updated - refresh this tab to reconnect.'
+      );
+      return;
+    }
     window.setTimeout(connect, RECONNECT_DELAY_MS);
   });
 
   port.postMessage({ type: 'GET_STATE' } satisfies PortMessage);
 }
 
-window.addEventListener('message', (event: MessageEvent) => {
+function onPageMessage(event: MessageEvent): void {
   if (event.source !== window) return;
   const data = event.data as WindowEnvelope | undefined;
   if (!data || data.source !== PAGE_SOURCE) return;
@@ -131,7 +175,12 @@ window.addEventListener('message', (event: MessageEvent) => {
     } satisfies PortMessage);
   } else if (data.type === 'CLOSE_SIDEBAR') {
     port?.postMessage({ type: 'CLOSE_SIDEBAR' } satisfies PortMessage);
+  } else if (data.type === 'FORGET_ROOM') {
+    port?.postMessage({ type: 'FORGET_ROOM' } satisfies PortMessage);
   }
-});
+}
 
-connect();
+if (enabled) {
+  window.addEventListener('message', onPageMessage);
+  connect();
+}

@@ -28,17 +28,14 @@
  * after the fullscreen element enters the top layer stacks on top of it.
  */
 
-import { netflixAdapter } from './adapters/netflix';
-import { primeVideoAdapter } from './adapters/primevideo';
-import { youtubeAdapter } from './adapters/youtube';
+import { adapterForHost } from './adapters/index';
 import { SIDEBAR_PORT, type CallHandoff, type PortMessage, type RoomInfo } from './messages';
 
 /**
- * Same list the sync engine uses, consulted here only for `dockedCss` - how
+ * Same registry the sync engine uses, consulted here only for `dockedCss` - how
  * this platform's player has to be pinned once the page gets narrower.
  */
-const ADAPTERS = [youtubeAdapter, netflixAdapter, primeVideoAdapter];
-const adapter = ADAPTERS.find((a) => a.matches(location.hostname));
+const adapter = adapterForHost(location.hostname);
 
 const RECONNECT_DELAY_MS = 1000;
 const WIDTH_KEY = 'syncflix_sidebar_width';
@@ -91,6 +88,10 @@ function connect(): void {
       pendingCall = msg.call ?? null;
       dock(false);
     } else if (msg.type === 'CLOSE_SIDEBAR') {
+      undock();
+    } else if (msg.type === 'FORGET_ROOM') {
+      // The room is over for this user: no panel, and no launcher offering it.
+      roomInfo = null;
       undock();
     }
   });
@@ -529,6 +530,10 @@ function ensureFrame(): boolean {
   // where the room is a public https origin.
   frame.allow =
     'camera; microphone; display-capture; autoplay; clipboard-write; fullscreen; picture-in-picture; local-network-access';
+  // The room gets the streaming site's origin and nothing more - not the full
+  // URL of what is being watched - and that origin stays readable to the
+  // frame, which checks it before acting as the docked panel.
+  frame.referrerPolicy = 'origin';
   frame.src = url;
   panel.appendChild(frame);
   return true;
@@ -728,7 +733,10 @@ interface CompanionMessage {
 }
 
 window.addEventListener('message', (event: MessageEvent) => {
-  if (!roomInfo || event.origin !== new URL(roomInfo.origin).origin) return;
+  // Only our own frame speaks for the panel - not another frame on the page
+  // that happens to share the room's origin.
+  if (!roomInfo || !frame || event.source !== frame.contentWindow) return;
+  if (event.origin !== new URL(roomInfo.origin).origin) return;
   const data = event.data as CompanionMessage | undefined;
   if (data?.source !== 'syncflix-companion') return;
   if (data.type === 'SIDEBAR_READY') {

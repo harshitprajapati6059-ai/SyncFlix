@@ -30,6 +30,20 @@ npm run watch     # rebuild on change
 
 After editing extension code: rebuild, then click the reload icon on the
 extension card in `chrome://extensions`, and reload the SyncFlix + video tabs.
+Bump `version` in `manifest.json` when behaviour changes: the production build
+writes it to `../public/downloads/syncflix-extension.json`, and the room page
+tells anyone on an older install to update.
+
+## Which sites can drive it
+
+The bridge is injected on every `*.netlify.app` and dev-tunnel host so deploy
+previews and tunnels work - but anyone can publish a page there, so injection
+is not trust. Only the origins in `TRUSTED_SITE_ORIGINS` (`src/messages.ts`:
+production and `localhost:4028`) are routed automatically. Any other origin
+that opens a room is listed in the popup with an **Allow** button; until it is
+allowed it gets a blank state, no player events, and its commands are dropped.
+The docked panel is additionally only honoured as a direct frame of a streaming
+tab running our sidebar host, on the room's own origin.
 
 ## Watch mode (the docked sidebar)
 
@@ -79,7 +93,7 @@ How it fits together:
 
 1. Add `src/adapters/<name>.ts` exporting a `PlatformAdapter` - `matches()` claims
    the hostname, `findVideo()` returns the player's element (never a trailer's).
-2. Register it in the `ADAPTERS` list in `src/player.ts`.
+2. Register it in the `ADAPTERS` list in `src/adapters/index.ts`.
 3. Add the host match patterns to `manifest.json`.
 
 Optional hooks cover platform misbehaviour: `seek`/`play`/`pause` when the element

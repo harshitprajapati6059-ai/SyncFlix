@@ -5,19 +5,34 @@ import { useRouter, useSearchParams } from 'next/navigation';
 import { ArrowLeft, Hash, Loader2, AlertCircle, ArrowRight, User, RefreshCw } from 'lucide-react';
 import { toast } from 'sonner';
 import SyncLogo from '@/components/ui/SyncLogo';
-import { getRoomByCode } from '@/services/roomService';
+import { getRoomByCode, RoomLookupError, type ConnectionProblem } from '@/services/roomService';
 import { isValidRoomCodeFormat, normalizeRoomCode } from '@/utils/roomCode';
 import { generateUserId, generateUsername } from '@/utils/username';
-import { setSessionIdentity } from '@/utils/session';
+import { grantRoomEntry, setSessionIdentity } from '@/utils/session';
 
-type ErrorType = 'invalid_format' | 'not_found' | 'expired' | 'network' | null;
+type ErrorType =
+  'invalid_format' | 'not_found' | 'expired' | 'name_taken' | ConnectionProblem | null;
 
 const ERROR_MESSAGES: Record<NonNullable<ErrorType>, string> = {
   invalid_format: 'Room codes are 6 characters - letters and numbers only.',
   not_found: 'No active room found with that code. Check the code and try again.',
   expired: 'That room has expired. Ask the host to create a new one.',
-  network: 'Connection failed. Check your network and try again.',
+  name_taken: 'Someone in this room already goes by that name - pick another one.',
+  // The server being down used to read as "no room with that code", which sent
+  // people re-typing a code that was fine. These say what is actually wrong.
+  offline: "You're offline. Reconnect to the internet and try again.",
+  unreachable:
+    "Can't reach the SyncFlix server right now, so rooms can't be checked. Try again in a few minutes.",
+  rejected: 'The SyncFlix server refused the connection. This needs fixing on our side.',
+  misconfigured: 'SyncFlix is not set up to connect to its server. This needs fixing on our side.',
 };
+
+/** The errors about the code itself, as opposed to the name or the connection. */
+const CODE_ERRORS: ReadonlySet<NonNullable<ErrorType>> = new Set([
+  'invalid_format',
+  'not_found',
+  'expired',
+]);
 
 export default function JoinRoomContent() {
   const router = useRouter();
@@ -51,12 +66,12 @@ export default function JoinRoomContent() {
     [errorType]
   );
 
-  const handleKeyDown = useCallback(
-    (e: React.KeyboardEvent) => {
-      if (e.key === 'Enter') handleSubmit();
-    },
-    [code]
-  );
+  // Deliberately not memoised: it calls handleSubmit, which reads the current
+  // name and loading flag. Memoised on the code alone, pressing Enter in the
+  // name field submitted whatever name was there when the code was last typed.
+  const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (e.key === 'Enter') void handleSubmit();
+  };
 
   const handleSubmit = async () => {
     if (isLoading) return;
@@ -97,20 +112,35 @@ export default function JoinRoomContent() {
         return;
       }
 
+      // Two people under one name can't be told apart in the roster, the call
+      // or chat, and an @mention of that name can only ever reach one of them.
+      const lower = name.toLowerCase();
+      if (room.occupantNames.some((taken) => taken.trim().toLowerCase() === lower)) {
+        setErrorType('name_taken');
+        setIsLoading(false);
+        nameRef.current?.focus();
+        nameRef.current?.select();
+        return;
+      }
+
       // Anonymous, per-tab identity (no auth). Presence tracking uses this.
       const userId = generateUserId();
       setSessionIdentity({ userId, username: name, role: 'viewer' });
+      grantRoomEntry(room.code, 'viewer');
 
       toast.success(`Joining room ${room.code}`);
       router.push(`/room-page?code=${room.code}&role=viewer`);
-    } catch {
-      setErrorType('network');
+    } catch (err) {
+      setErrorType(err instanceof RoomLookupError ? err.problem : 'unreachable');
       setIsLoading(false);
     }
   };
 
   const hasError = errorType !== null;
-  const isReady = code.length === 6 && username.trim().length > 0 && !hasError && !isLoading;
+  // Only a problem with the code itself paints the code field red; a taken name
+  // or a dead connection is not something retyping the code would fix.
+  const codeError = errorType !== null && CODE_ERRORS.has(errorType);
+  const isReady = code.length === 6 && username.trim().length > 0 && !codeError && !isLoading;
 
   return (
     <div className="min-h-screen supports-[min-height:100dvh]:min-h-dvh flex flex-col items-center justify-between bg-background px-6">
@@ -171,7 +201,7 @@ export default function JoinRoomContent() {
                 spellCheck={false}
                 disabled={isLoading}
                 className={`input-field pl-9 font-mono text-center text-xl tracking-widest uppercase font-semibold transition-all duration-150 ${
-                  hasError
+                  codeError
                     ? 'border-[var(--status-error)] focus:border-[var(--status-error)] focus:ring-[var(--status-error)]'
                     : code.length === 6
                       ? 'border-[var(--status-synced)] focus:border-[var(--status-synced)] focus:ring-[var(--status-synced)]'
@@ -185,7 +215,7 @@ export default function JoinRoomContent() {
                     key={`dot-${i}`}
                     className={`w-1 h-1 rounded-full transition-all duration-150 ${
                       i < code.length
-                        ? hasError
+                        ? codeError
                           ? 'bg-[var(--status-error)]'
                           : 'bg-primary'
                         : 'bg-border'
@@ -223,7 +253,10 @@ export default function JoinRoomContent() {
                 id="display-name"
                 type="text"
                 value={username}
-                onChange={(e) => setUsername(e.target.value.slice(0, 20))}
+                onChange={(e) => {
+                  setUsername(e.target.value.slice(0, 20));
+                  if (errorType === 'name_taken') setErrorType(null);
+                }}
                 onKeyDown={handleKeyDown}
                 placeholder="Your name"
                 maxLength={20}

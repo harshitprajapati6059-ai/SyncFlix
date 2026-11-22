@@ -17,7 +17,7 @@ const STEPS = [
   {
     icon: FolderOpen,
     title: 'Unzip the file',
-    body: 'Right click the zip file and choose "Extract All". Remember where the folder ends up, you will need it in a moment.',
+    body: 'Right click the zip file and choose "Extract All". Put the folder somewhere permanent, like Documents, not Downloads: Chrome runs the extension from that folder, so deleting it removes the extension.',
   },
   {
     icon: Globe,
@@ -32,12 +32,12 @@ const STEPS = [
   {
     icon: Puzzle,
     title: 'Load the extension',
-    body: 'Click the "Load unpacked" button that appears, then pick the folder you unzipped in step 2. The SyncFlix icon should show up in your toolbar.',
+    body: 'Click the "Load unpacked" button that appears, then pick the folder you unzipped in step 2 (the one with manifest.json directly inside it). The SyncFlix icon should show up in your toolbar; pin it from the puzzle-piece menu so it stays visible.',
   },
   {
     icon: RefreshCw,
     title: 'Come back and refresh',
-    body: 'Return to this room and refresh the page. The banner at the bottom should now say "Waiting for extension" or "Extension connected". Open your video in another tab and you are ready to watch together.',
+    body: 'Return to this room and refresh the page. Refresh any YouTube, Netflix or Prime Video tab that was already open too: the extension only reaches tabs loaded after it was installed. The banner at the bottom should now say "Waiting for extension" or "Extension connected".',
   },
 ];
 
@@ -119,6 +119,12 @@ export default function InstallExtensionModal({ open, onClose }: InstallExtensio
           <p className="text-[11px] text-muted-foreground leading-relaxed bg-muted/50 rounded-lg px-3 py-2.5">
             Tip: extensions are installed per browser. If you switch from Chrome to Brave or use
             another computer, repeat these steps there too.
+          </p>
+
+          <p className="text-[11px] text-muted-foreground leading-relaxed bg-muted/50 rounded-lg px-3 py-2.5">
+            Updating: an unpacked extension never updates itself. When the room says a newer version
+            is out, download the zip again, extract it over the same folder, click the reload icon
+            on the SyncFlix card in your extensions page, then refresh your room and video tabs.
           </p>
         </div>
 

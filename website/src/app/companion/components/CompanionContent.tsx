@@ -26,12 +26,15 @@ import { announceSidebarReady } from '@/services/sidebarFrame';
 import CompanionLayout from './CompanionLayout';
 import CallAudio from '@/app/room-page/components/CallAudio';
 import CallHotkeys from '@/app/room-page/components/CallHotkeys';
-import RoomConnecting from '@/app/room-page/components/RoomConnecting';
+import RoomConnecting, { RoomUnreachable } from '@/app/room-page/components/RoomConnecting';
 
 function CompanionInner() {
-  const { connectionStatus } = useRoom();
+  const { connectionStatus, room } = useRoom();
 
   if (connectionStatus === 'connecting') return <RoomConnecting />;
+  // Same screen the room page shows: without it a dead backend left the panel
+  // on its normal layout with a red dot and nothing to explain it.
+  if (connectionStatus === 'error') return <RoomUnreachable code={room?.code ?? ''} />;
 
   return (
     <>

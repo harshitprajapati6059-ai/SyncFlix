@@ -32,7 +32,8 @@ interface WindowEnvelope {
     | 'HOST_VIDEO'
     | 'ROOM_INFO'
     | 'OPEN_SIDEBAR'
-    | 'CLOSE_SIDEBAR';
+    | 'CLOSE_SIDEBAR'
+    | 'FORGET_ROOM';
   payload?: unknown;
 }
 
@@ -98,6 +99,45 @@ export function closeExtensionSidebar(): void {
   post('CLOSE_SIDEBAR');
 }
 
+/**
+ * Tell the extension the user has left this room for good.
+ *
+ * Without it the extension keeps offering the room - a "Watch together" pill on
+ * every streaming page - until its staleness timeout runs out. Call it from an
+ * explicit Leave, not from unmounting: closing or reloading the tab is not
+ * leaving, and the docked sidebar depends on the room outliving its tab.
+ */
+export function forgetRoomInExtension(): void {
+  post('FORGET_ROOM');
+}
+
+/**
+ * The extension version the site currently offers for download, written next
+ * to the zip by the extension's build. Null when it can't be read.
+ */
+export async function fetchLatestExtensionVersion(): Promise<string | null> {
+  try {
+    const res = await fetch('/downloads/syncflix-extension.json', { cache: 'no-cache' });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { version?: unknown };
+    return typeof data.version === 'string' ? data.version : null;
+  } catch {
+    return null;
+  }
+}
+
+/** True when dotted version `a` is older than `b` ("0.4.0" < "0.5.0"). */
+export function isOlderVersion(a: string, b: string): boolean {
+  const pa = a.split('.').map((n) => parseInt(n, 10) || 0);
+  const pb = b.split('.').map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const x = pa[i] ?? 0;
+    const y = pb[i] ?? 0;
+    if (x !== y) return x < y;
+  }
+  return false;
+}
+
 export interface ExtensionBridgeHandlers {
   /** Extension status changed (installed / video attached / lost). */
   onStateChange: (state: ExtensionState) => void;
@@ -148,6 +188,7 @@ export function connectExtensionBridge(handlers: ExtensionBridgeHandlers): () =>
         videoUrl: null,
         sidebarAvailable: last?.sidebarAvailable ?? false,
         sidebarActive: last?.sidebarActive ?? false,
+        needsApproval: last?.needsApproval ?? false,
       });
     } else if (data.type === 'EXTENSION_STATE') {
       const state = (data.payload ?? {}) as {
@@ -158,8 +199,10 @@ export function connectExtensionBridge(handlers: ExtensionBridgeHandlers): () =>
         videoUrl?: string | null;
         sidebarAvailable?: boolean;
         sidebarActive?: boolean;
+        needsApproval?: boolean;
       };
       emit({
+        needsApproval: state.needsApproval === true,
         status: state.status ?? 'waiting',
         platform: state.platform ?? null,
         version: state.version || last?.version || null,

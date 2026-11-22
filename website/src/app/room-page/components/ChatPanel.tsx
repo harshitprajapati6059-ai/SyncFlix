@@ -56,6 +56,7 @@ export default function ChatPanel() {
     deleteMessageForEveryone,
     currentUser,
     users,
+    connectionStatus,
   } = useRoom();
   const [input, setInput] = useState('');
   const [replyTo, setReplyTo] = useState<ChatReplyRef | null>(null);
@@ -99,19 +100,35 @@ export default function ChatPanel() {
   const atBottomRef = useRef(true);
   const [missedBelow, setMissedBelow] = useState(0);
 
+  // Scrolls the list itself, never scrollIntoView. That walks up and scrolls
+  // every ancestor too - including the overflow-hidden pane tracks the room's
+  // tabs slide in, which shoved the whole layout sideways whenever a message
+  // arrived while chat was mounted but off screen.
   const scrollToBottom = useCallback((behavior: ScrollBehavior = 'smooth') => {
-    bottomRef.current?.scrollIntoView({ behavior, block: 'end' });
+    const list = listRef.current;
+    list?.scrollTo({ top: list.scrollHeight, behavior });
     atBottomRef.current = true;
     setMissedBelow(0);
   }, []);
 
+  // Only scrolling *up* lets go of the bottom. Judging by distance alone broke
+  // during a burst: each arrival starts a smooth scroll, the next message lands
+  // mid-animation, and the scroll events in between measured the list as far
+  // from the bottom it was still travelling towards - so the panel decided you
+  // had scrolled away and stopped following after a handful of messages.
+  const lastScrollTopRef = useRef(0);
   const handleScroll = useCallback(() => {
     const el = listRef.current;
     if (!el) return;
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const atBottom = distance <= AT_BOTTOM_SLACK_PX;
-    atBottomRef.current = atBottom;
-    if (atBottom) setMissedBelow(0);
+    const movedUp = el.scrollTop < lastScrollTopRef.current - 1;
+    lastScrollTopRef.current = el.scrollTop;
+    if (distance <= AT_BOTTOM_SLACK_PX) {
+      atBottomRef.current = true;
+      setMissedBelow(0);
+    } else if (movedUp) {
+      atBottomRef.current = false;
+    }
   }, []);
 
   // Only a *growing* list is new conversation. Deleting for yourself shortens
@@ -162,9 +179,15 @@ export default function ChatPanel() {
 
   const jumpToQuoted = useCallback((messageId: string) => {
     const el = messageEls.current.get(messageId);
+    const list = listRef.current;
     // Not in our list: sent before we joined, since there is no chat history.
-    if (!el) return;
-    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    if (!el || !list) return;
+    // Centred by hand for the same reason scrollToBottom avoids scrollIntoView.
+    const elRect = el.getBoundingClientRect();
+    const listRect = list.getBoundingClientRect();
+    const top =
+      list.scrollTop + (elRect.top - listRect.top) - (list.clientHeight - elRect.height) / 2;
+    list.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
     setHighlightId(messageId);
   }, []);
 
@@ -201,6 +224,12 @@ export default function ChatPanel() {
     [refreshMention]
   );
 
+  // Stable, so memoised rows are not all re-rendered by a new arrow each pass.
+  const mentionUser = useCallback(
+    (username: string) => insertAtCaret(`@${username} `),
+    [insertAtCaret]
+  );
+
   const chooseMention = useCallback(
     (target: MentionTarget) => {
       if (!mention) return;
@@ -217,14 +246,28 @@ export default function ChatPanel() {
     [input, mention]
   );
 
+  // Chat has no server behind it: a message broadcast while we are off the
+  // channel reaches nobody, and nothing replays it later. It used to be added to
+  // our own list regardless, as if it had gone. Now it stays in the composer
+  // with a note, and sending again once we are back is the retry.
+  const [notSent, setNotSent] = useState(false);
+  const online = connectionStatus === 'connected';
+  useEffect(() => {
+    if (online) setNotSent(false);
+  }, [online]);
+
   const handleSend = useCallback(() => {
     const msg = input.trim();
     if (!msg) return;
+    if (!online) {
+      setNotSent(true);
+      return;
+    }
     sendChatMessage(msg, replyTo);
     setInput('');
     setReplyTo(null);
     setMention(null);
-  }, [input, replyTo, sendChatMessage]);
+  }, [input, online, replyTo, sendChatMessage]);
 
   const handleKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
     if (mentionOpen) {
@@ -351,7 +394,7 @@ export default function ChatPanel() {
                 onReply={startReply}
                 onReact={toggleReaction}
                 onJumpToQuoted={jumpToQuoted}
-                onMentionUser={(username) => insertAtCaret(`@${username} `)}
+                onMentionUser={mentionUser}
                 onDeleteForMe={handleDeleteForMe}
                 onDeleteForEveryone={deleteMessageForEveryone}
                 registerEl={registerEl}
@@ -376,6 +419,11 @@ export default function ChatPanel() {
 
       {/* Composer */}
       <div className="px-3 pb-3 pt-2 border-t border-border shrink-0">
+        {notSent && !online && (
+          <p role="status" className="mb-2 text-[10px] text-[var(--status-warning)] fade-in-up">
+            Not sent - you&apos;re not connected to the room. Send it again once you&apos;re back.
+          </p>
+        )}
         {replyTo && (
           <div className="flex items-stretch gap-1.5 mb-2 rounded-lg overflow-hidden bg-muted/60">
             <span className="w-0.5 shrink-0 bg-primary" />
@@ -472,6 +520,7 @@ export default function ChatPanel() {
               closeOnSelect={false}
             />
             <button
+              type="button"
               onClick={handleSend}
               disabled={!input.trim()}
               className="shrink-0 tap-44 p-1 rounded-lg text-muted-foreground hover:text-primary disabled:opacity-30 transition-all duration-150 active:scale-95"

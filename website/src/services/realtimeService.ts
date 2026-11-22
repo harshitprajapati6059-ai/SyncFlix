@@ -20,7 +20,13 @@
 import type { RealtimeChannel as SupabaseRealtimeChannel } from '@supabase/supabase-js';
 import { createClient } from '@/lib/supabase/client';
 import { createBackgroundTicker, type BackgroundTicker } from '@/services/backgroundTicker';
-import { getRoomJoinedAt, getRoomHostSeq, getRoomHostOnly } from '@/utils/session';
+import {
+  getRoomJoinedAt,
+  getRoomHostSeq,
+  getRoomHostOnly,
+  isFirstRoomJoin,
+  setRoomJoinedAt,
+} from '@/utils/session';
 import type { SyncEventType, PresenceUser, UserRole } from '@/types/room';
 
 export type EventHandler = (
@@ -34,14 +40,21 @@ export type PresenceHandler = (users: PresenceUser[]) => void;
  * still ours and is coming back, so the UI stays where it is rather than being
  * replaced by the first-connect screen. `disconnected` is only ever reached by
  * leaving deliberately.
+ *
+ * `error` means the room has never been reached and it has been long enough to
+ * say so - see INITIAL_CONNECT_DEADLINE_MS. It is not terminal: attempts carry
+ * on underneath, and the first one that lands moves straight to `connected`.
  */
 export type ConnectionStatus =
   'connecting' | 'connected' | 'reconnecting' | 'disconnected' | 'error';
 export type StatusHandler = (status: ConnectionStatus) => void;
 
 export interface RealtimeChannel {
-  /** Register a handler for an incoming broadcast event. Call before connect(). */
-  subscribe: (event: SyncEventType, handler: EventHandler) => void;
+  /**
+   * Register a handler for an incoming broadcast event. Call before connect()
+   * where possible. Returns a function that removes this handler again.
+   */
+  subscribe: (event: SyncEventType, handler: EventHandler) => () => void;
   /** Register a handler that fires whenever the presence roster changes. */
   onPresenceChange: (handler: PresenceHandler) => void;
   /** Register a handler for connection-status transitions. */
@@ -126,6 +139,17 @@ const WATCHDOG_INTERVAL_MS = 5000;
  * ordinary case of a socket that simply blinked - gets first refusal.
  */
 const STALL_TIMEOUT_MS = 12000;
+
+/**
+ * How long a first connection may fail before the room says it can't be
+ * reached, instead of showing "Connecting" indefinitely.
+ *
+ * Without this, a Supabase project that was paused or deleted - or a network
+ * that blocks websockets - left the room on its spinner for ever with nothing
+ * to explain it. The failure itself is quick (a dead host errors the channel in
+ * well under a second); the wait is for the retries that ride out a blip.
+ */
+const INITIAL_CONNECT_DEADLINE_MS = 10000;
 
 /** The least time between two presence publishes prompted by returning to the tab. */
 const WAKE_TRACK_COOLDOWN_MS = 60000;
@@ -212,6 +236,7 @@ export function createRealtimeChannel(roomCode: string, user: ChannelUser): Real
   const supabase = createClient();
   // Sticky across reloads - host election reads this, and a fresh timestamp on
   // every mount meant refreshing the page cost you the host role.
+  const firstJoin = isFirstRoomJoin(roomCode);
   const joinedAt = getRoomJoinedAt(roomCode);
   const topic = `room:${roomCode}`;
 
@@ -235,6 +260,8 @@ export function createRealtimeChannel(roomCode: string, user: ChannelUser): Real
   /** True once we have been in the room, which is what makes a later loss a *re*connect. */
   let everConnected = false;
   let status: ConnectionStatus = 'connecting';
+  /** When connect() was called - the clock INITIAL_CONNECT_DEADLINE_MS runs on. */
+  let startedAt = 0;
   let attempt = 0;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   /** When the pending retry is due, so the watchdog can fire it on time. */
@@ -250,6 +277,20 @@ export function createRealtimeChannel(roomCode: string, user: ChannelUser): Real
     status = next;
     statusHandler?.(next);
   };
+
+  /**
+   * The status to show while not connected. A room we have been in is coming
+   * back; one we have never reached is still on its way until the deadline,
+   * and past it is reported as unreachable - and stays so until an attempt
+   * actually lands, rather than flickering back to "connecting" on each retry.
+   */
+  const notConnected = (): ConnectionStatus => {
+    if (everConnected) return 'reconnecting';
+    return Date.now() - startedAt >= INITIAL_CONNECT_DEADLINE_MS ? 'error' : 'connecting';
+  };
+
+  /** Said once per room, so a dead host doesn't fill the console on every retry. */
+  let warnedUnreachable = false;
 
   let rev = 0;
   /** Pending coalesced publish of mic/camera/screen flags - see updatePresence. */
@@ -358,6 +399,40 @@ export function createRealtimeChannel(roomCode: string, user: ChannelUser): Real
     trackSelf();
   };
 
+  /** Settled on the first presence state this document receives - see guardJoinOrder. */
+  let joinOrderChecked = !firstJoin;
+
+  /**
+   * Make sure a newcomer sorts *after* everyone who was already here.
+   *
+   * joinedAt is a wall-clock stamp from each participant's own machine, and the
+   * earliest one is host. A newcomer whose clock runs behind the host's - by
+   * more than the time since the host arrived, which for someone joining a
+   * minute in is an ordinary amount of skew - stamped an earlier time than the
+   * host and took the role the instant they walked in.
+   *
+   * Everyone in the first presence state we receive was here before us, by
+   * definition, so our stamp is moved past the latest of theirs, once. Only a
+   * first arrival does this: a reload keeps its pinned stamp, which is how a
+   * host who refreshes stays host.
+   */
+  const guardJoinOrder = () => {
+    if (joinOrderChecked) return;
+    joinOrderChecked = true;
+    let latest: string | null = null;
+    for (const [key, meta] of roster) {
+      if (key === user.userId || typeof meta.joinedAt !== 'string') continue;
+      if (latest === null || meta.joinedAt > latest) latest = meta.joinedAt;
+    }
+    // An empty room, or one whose every stamp is already behind ours.
+    if (latest === null || latest < selfPresence.joinedAt) return;
+    const parsed = Date.parse(latest);
+    if (!Number.isFinite(parsed)) return;
+    selfPresence.joinedAt = new Date(parsed + 1).toISOString();
+    setRoomJoinedAt(roomCode, selfPresence.joinedAt);
+    trackSelf();
+  };
+
   /**
    * Wire the roster listeners onto a freshly built channel.
    *
@@ -396,6 +471,7 @@ export function createRealtimeChannel(roomCode: string, user: ChannelUser): Real
     // emit here covers however many joins and leaves that diff carried.
     ch.on('presence', { event: 'sync' }, () => {
       if (channel !== ch) return;
+      guardJoinOrder();
       reclaimSeat();
       emitPresence();
     });
@@ -480,7 +556,7 @@ export function createRealtimeChannel(roomCode: string, user: ChannelUser): Real
     bindPresence(ch);
     boundEvents.forEach((event) => bindBroadcast(ch, event));
 
-    ch.subscribe((state) => {
+    ch.subscribe((state, err) => {
       // A callback from a channel we have already thrown away says nothing
       // about the one we are on now.
       if (stopped || channel !== ch) return;
@@ -491,6 +567,13 @@ export function createRealtimeChannel(roomCode: string, user: ChannelUser): Real
         trackSelf();
         setStatus('connected');
       } else if (state === 'CHANNEL_ERROR' || state === 'TIMED_OUT' || state === 'CLOSED') {
+        if (!everConnected && !warnedUnreachable && state !== 'CLOSED') {
+          warnedUnreachable = true;
+          // warn, not error: the dev overlay flags errors, and this one is retried.
+          console.warn(
+            `[SyncFlix] Realtime join failed (${state}${err ? `: ${err.message}` : ''}); retrying.`
+          );
+        }
         scheduleReopen();
       }
     });
@@ -499,7 +582,7 @@ export function createRealtimeChannel(roomCode: string, user: ChannelUser): Real
   /** Try again later, backing off, for as long as it takes. */
   const scheduleReopen = () => {
     if (stopped || retryTimer !== null) return;
-    setStatus(everConnected ? 'reconnecting' : 'connecting');
+    setStatus(notConnected());
     const delay = RETRY_DELAYS_MS[Math.min(attempt, RETRY_DELAYS_MS.length - 1)];
     attempt += 1;
     retryAt = Date.now() + delay;
@@ -513,11 +596,42 @@ export function createRealtimeChannel(roomCode: string, user: ChannelUser): Real
   const reopenNow = () => {
     if (stopped) return;
     attempt = 0;
-    setStatus(everConnected ? 'reconnecting' : 'connecting');
+    setStatus(notConnected());
     openChannel();
   };
 
   const isHealthy = () => supabase.realtime.isConnected() && channel?.state === 'joined';
+
+  const isOffline = () => typeof navigator !== 'undefined' && navigator.onLine === false;
+
+  /** The network went away at some point since the last rejoin - see onOnline. */
+  let wentOffline = false;
+
+  /**
+   * Losing the network is reported the moment the browser knows, not when the
+   * socket finally notices. That took 15-20s - a missed heartbeat or two -
+   * during which the header said "Connected" and chat sent into nothing.
+   */
+  const onOffline = () => {
+    if (stopped || !started) return;
+    wentOffline = true;
+    setStatus(notConnected());
+  };
+
+  /**
+   * Back online: rebuild rather than trust the old socket. One that lived
+   * through the outage can still read as open with nothing at the other end,
+   * which wake() alone would take at its word.
+   */
+  const onOnline = () => {
+    if (stopped || !started) return;
+    if (wentOffline) {
+      wentOffline = false;
+      reopenNow();
+      return;
+    }
+    wake();
+  };
 
   /**
    * The periodic health check.
@@ -532,7 +646,16 @@ export function createRealtimeChannel(roomCode: string, user: ChannelUser): Real
   const checkHealth = () => {
     if (stopped || !started) return;
 
+    // The browser says there is no network: nothing below can be healthy, and
+    // a socket that has not noticed yet must not be reported as connected.
+    if (isOffline()) {
+      setStatus(notConnected());
+      return;
+    }
+
     if (retryTimer !== null) {
+      // Between attempts is also where the first-connect deadline runs out.
+      setStatus(notConnected());
       // A rejoin is already queued - but it is queued on a page timer, and a
       // hidden tab can stretch a two-second wait into a minute. This tick is
       // not throttled, so it is what actually makes the attempt on time.
@@ -550,7 +673,7 @@ export function createRealtimeChannel(roomCode: string, user: ChannelUser): Real
     }
 
     if (!supabase.realtime.isConnected()) supabase.realtime.connect();
-    setStatus(everConnected ? 'reconnecting' : 'connecting');
+    setStatus(notConnected());
 
     // Give the library's own rejoin first refusal - it is quicker than a
     // rebuild when the socket merely blinked. Past this window, whatever it is
@@ -570,7 +693,7 @@ export function createRealtimeChannel(roomCode: string, user: ChannelUser): Real
    * reloading the page.
    */
   const wake = () => {
-    if (stopped || !started) return;
+    if (stopped || !started || isOffline()) return;
     if (!isHealthy()) {
       reopenNow();
       return;
@@ -597,7 +720,8 @@ export function createRealtimeChannel(roomCode: string, user: ChannelUser): Real
     if (typeof window === 'undefined') return;
     document.addEventListener('visibilitychange', onVisibility);
     document.addEventListener('resume', wake); // page lifecycle: back from frozen
-    window.addEventListener('online', wake);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
     window.addEventListener('focus', wake);
     window.addEventListener('pageshow', wake);
   };
@@ -606,7 +730,8 @@ export function createRealtimeChannel(roomCode: string, user: ChannelUser): Real
     if (typeof window === 'undefined') return;
     document.removeEventListener('visibilitychange', onVisibility);
     document.removeEventListener('resume', wake);
-    window.removeEventListener('online', wake);
+    window.removeEventListener('online', onOnline);
+    window.removeEventListener('offline', onOffline);
     window.removeEventListener('focus', wake);
     window.removeEventListener('pageshow', wake);
   };
@@ -621,6 +746,14 @@ export function createRealtimeChannel(roomCode: string, user: ChannelUser): Real
         boundEvents.add(event);
         if (channel) bindBroadcast(channel, event);
       }
+      // The channel-level listener stays bound (Supabase can't unbind just one
+      // broadcast listener); it simply has one handler fewer to call.
+      return () => {
+        const list = eventHandlers.get(event);
+        if (!list) return;
+        const index = list.indexOf(handler);
+        if (index !== -1) list.splice(index, 1);
+      };
     },
 
     onPresenceChange(handler) {
@@ -634,6 +767,7 @@ export function createRealtimeChannel(roomCode: string, user: ChannelUser): Real
     connect() {
       if (started || stopped) return;
       started = true;
+      startedAt = Date.now();
       setStatus('connecting');
       addWakeListeners();
       watchdog = createBackgroundTicker(WATCHDOG_INTERVAL_MS, checkHealth);
@@ -646,7 +780,20 @@ export function createRealtimeChannel(roomCode: string, user: ChannelUser): Real
         senderName: user.username,
         payload,
       };
-      void channel?.send({ type: 'broadcast', event, payload: envelope });
+      const ch = channel;
+      if (!ch || isOffline()) return;
+      if (isHealthy()) {
+        void ch.send({ type: 'broadcast', event, payload: envelope });
+        return;
+      }
+      // Not joined - mid-rejoin, or the page is going away: the socket library
+      // drops its connection on pagehide, before the goodbyes sent from our own
+      // pagehide handlers. send() would quietly reroute those over HTTP with a
+      // deprecation warning each time; this is the same delivery, asked for
+      // explicitly.
+      ch.httpSend(event, envelope).catch(() => {
+        // Best-effort, as a websocket broadcast is.
+      });
     },
 
     updatePresence(state) {

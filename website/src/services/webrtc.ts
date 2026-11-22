@@ -286,6 +286,21 @@ function mediaUnavailableReason(): CallMediaError | null {
 const ICE_CONFIG_WAIT_MS = 2500;
 
 /**
+ * How often a call re-asks for its ICE servers while it is running.
+ *
+ * The servers used to be fetched once, when the manager was created, and kept
+ * for the life of the page. Two things go wrong with that over the length of a
+ * film. TURN credentials are minted with a lifetime, and every connection built
+ * after it - a late joiner, a rebuild after a network change - would be built
+ * with credentials the relay no longer accepts. And a fetch that failed at page
+ * load (a flaky network is exactly when people reload) left the call on STUN
+ * for good, which for a phone on mobile data means never connecting. The
+ * second case is retried far sooner, since nothing is working until it lands.
+ */
+const ICE_REFRESH_MS = 10 * 60_000;
+const ICE_RETRY_AFTER_FALLBACK_MS = 30_000;
+
+/**
  * How long a connection may sit unconnected before the console says why it
  * probably is. Past the first ICE restart and the first rebuild, so a call that
  * was only ever going to take a few seconds never trips it.
@@ -528,17 +543,45 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
    */
   let iceConfig: IceConfig = fallbackIceConfig();
   let iceConfigLoaded = false;
+  /** When the servers in `iceConfig` were last asked for - see ICE_REFRESH_MS. */
+  let iceConfigAt = Date.now();
+  let iceRefreshing = false;
   const iceReady = loadIceServers()
     .then((config) => {
+      const changed = JSON.stringify(config.servers) !== JSON.stringify(iceConfig.servers);
       iceConfig = config;
       iceConfigLoaded = true;
-      adoptIceConfig();
+      iceConfigAt = Date.now();
+      if (changed) adoptIceConfig({ restart: true });
     })
     .catch(() => {
       // loadIceServers already falls back rather than rejecting; this is only
       // here so an unexpected throw can't leave the promise unhandled.
       iceConfigLoaded = true;
     });
+
+  /** Re-ask for the servers when they are due - see ICE_REFRESH_MS. Watchdog-driven. */
+  const refreshIceConfig = () => {
+    if (iceRefreshing || !iceConfigLoaded) return;
+    const due = iceConfig.fallback ? ICE_RETRY_AFTER_FALLBACK_MS : ICE_REFRESH_MS;
+    if (Date.now() - iceConfigAt < due) return;
+    iceRefreshing = true;
+    iceConfigAt = Date.now();
+    void loadIceServers()
+      .then((config) => {
+        // A failed refresh answers with the local stand-in. Never trade a
+        // working relay for it: stale credentials may still be accepted, and
+        // STUN alone certainly won't get a phone through.
+        if (config.fallback && !iceConfig.fallback) return;
+        if (JSON.stringify(config.servers) === JSON.stringify(iceConfig.servers)) return;
+        const gainedRelay = config.relay && !iceConfig.relay;
+        iceConfig = config;
+        adoptIceConfig({ restart: gainedRelay });
+      })
+      .finally(() => {
+        iceRefreshing = false;
+      });
+  };
   const peers = new Map<string, PeerEntry>();
   const remoteStreams = new Map<string, MediaStream>();
   /** Serializes signal handling per peer - see handleSignal. */
@@ -673,6 +716,17 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
       videoInputIds = devices
         .filter((d) => d.kind === 'videoinput' && d.deviceId && d.deviceId !== 'default')
         .map((d) => d.deviceId);
+      // Same for the microphone, and for the same reason: a USB headset pulled
+      // out mid-call ends its track, and recovery would otherwise go on asking
+      // for that exact device - and being refused - for the rest of the call,
+      // with the mic button still showing live. Only when the list is readable
+      // (labels present), or a blank list would unpin a mic that is still there.
+      const audioIds = devices
+        .filter((d) => d.kind === 'audioinput' && d.label)
+        .map((d) => d.deviceId);
+      if (micDeviceId && audioIds.length > 0 && !audioIds.includes(micDeviceId)) {
+        micDeviceId = null;
+      }
     } catch {
       return; // Enumeration refused - leave the button hidden rather than guess.
     }
@@ -961,8 +1015,12 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
    * has already happened is not redone by itself, so the initiator restarts ICE
    * to gather again through the relay. The responder leaves it alone: the
    * restart is one side's job, and its own offer would collide.
+   *
+   * `restart: false` is a credential rotation on a call that already had its
+   * relay: the new servers are only needed by the next gathering, whenever that
+   * comes, so nothing is restarted just to use them.
    */
-  const adoptIceConfig = () => {
+  const adoptIceConfig = (opts: { restart: boolean }) => {
     if (peers.size === 0) return;
     peers.forEach((entry) => {
       try {
@@ -976,7 +1034,7 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
         console.warn('[SyncFlix] Could not apply ICE servers to a live connection:', err);
         return;
       }
-      if (entry.pc.connectionState === 'connected') return;
+      if (!opts.restart || entry.pc.connectionState === 'connected') return;
       if (!entry.initiator) return;
       try {
         entry.pc.restartIce(); // fires onnegotiationneeded → fresh offer
@@ -1193,6 +1251,10 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
     // call, with no way back but a reload. See recoverLocalMedia.
     void recoverLocalMedia();
 
+    // Fresh credentials before the old ones lapse, and another go at the
+    // endpoint if all we have is the local stand-in - see ICE_REFRESH_MS.
+    refreshIceConfig();
+
     // Snapshot: rebuildPeer() replaces entries in `peers`, and a Map visits
     // anything added mid-iteration - which would rebuild the same peer twice.
     Array.from(peers.keys()).forEach((peerId) => {
@@ -1358,11 +1420,13 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
       track.stop();
       return;
     }
-    const stale = localStream.getAudioTracks()[0];
-    if (stale) {
-      localStream.removeTrack(stale);
+    // Every audio track, not just the first: unmuting, pinning and recovery can
+    // each land a capture, and one left behind would hold a mic open (and the
+    // OS ducking with it) that nothing is sending and nothing will ever stop.
+    localStream.getAudioTracks().forEach((stale) => {
+      localStream!.removeTrack(stale);
       stale.stop();
-    }
+    });
     localStream.addTrack(track);
     peers.forEach((entry) => void entry.audioSender?.replaceTrack(track));
   };
@@ -1505,25 +1569,55 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
     );
   };
 
+  /**
+   * Which join is the current one, and whether one is still on its way in.
+   *
+   * Joining spans several awaits - the device list, getUserMedia with whatever
+   * prompt it brings, the ICE servers - and `inCall` only goes true at the end
+   * of them. Before this, nothing stood between those awaits and the rest of
+   * the world: a second press of Join (or the sidebar's resume landing on top
+   * of a click) opened a second camera and mic and orphaned the first, still
+   * lit; and hanging up, or the room disconnecting, while the prompt was open
+   * was a no-op that the join then overrode - arriving in a call the user had
+   * already left, on a manager that had already been destroyed, with the camera
+   * held for the life of the tab. leave() now bumps the counter, and a join that
+   * finds itself superseded lets go of whatever it captured.
+   */
+  let joinAttempt = 0;
+  let joining = false;
+
   const join = async (prefs?: JoinPreferences) => {
-    if (inCall) return;
+    if (inCall || joining) return;
+    joining = true;
+    const attempt = ++joinAttempt;
+    try {
+      await joinCall(prefs, () => attempt !== joinAttempt);
+    } finally {
+      if (attempt === joinAttempt) joining = false;
+    }
+  };
+
+  const joinCall = async (prefs: JoinPreferences | undefined, abandoned: () => boolean) => {
     const wantCamera = prefs?.camera ?? true;
     const wantMic = prefs?.mic ?? true;
     // +1 for the joiner themself: joining as e.g. the 6th participant defaults
     // to audio-only so a rare big group call doesn't choke everyone's upload.
     const wantVideo = wantCamera && currentPeerIds.size + 1 <= VIDEO_PARTICIPANT_THRESHOLD;
 
+    // Held locally until the join is known to still be wanted - see joinAttempt.
+    // A superseded join must not write over the stream of the one that won.
+    let stream: MediaStream | null = null;
     const blocked = mediaUnavailableReason();
     if (!wantVideo && !wantMic) {
       // Resuming a call that was already both muted and camera-off. There is
       // nothing to capture, so nothing is opened - no device is touched, no
       // permission prompt appears, and hasMediaPermission stays unanswered so
       // either button can still go and get one later.
-      localStream = new MediaStream();
+      stream = new MediaStream();
     } else if (blocked) {
       // Nothing to ask for - getUserMedia doesn't exist here. Join receive-only
       // so the room is still usable, and let the UI explain the real reason.
-      localStream = new MediaStream();
+      stream = new MediaStream();
       hasMediaPermission = false;
       mediaError = blocked;
     } else {
@@ -1539,6 +1633,7 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
       // opened. On a first-ever visit the list is blank, this resolves to null,
       // and pinDedicatedMic covers it afterwards exactly as before.
       micDeviceId = wantMic ? await preferredMicDeviceId() : null;
+      if (abandoned()) return;
 
       // Each fallback drops one requirement, most valuable last: the camera
       // first, since a call without video is still a call; then the pinned
@@ -1564,24 +1659,29 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
           micDeviceId = null;
         }
         try {
-          localStream = await navigator.mediaDevices.getUserMedia({
+          stream = await navigator.mediaDevices.getUserMedia({
             video: attempt.video ? cameraConstraints() : false,
             audio: wantMic ? audioConstraints() : false,
           });
+          if (abandoned()) {
+            stream.getTracks().forEach((t) => t.stop());
+            return;
+          }
           hasMediaPermission = true;
           mediaError = null;
           failure = null;
           break;
         } catch (err) {
           failure = err;
+          if (abandoned()) return;
         }
       }
 
-      if (failure || !localStream) {
+      if (failure || !stream) {
         // No devices at all. Join anyway, receive-only: being able to see and
         // hear everyone else is far better than being locked out of the call.
         console.warn('[SyncFlix] Camera/mic unavailable, joining receive-only:', failure);
-        localStream = new MediaStream();
+        stream = new MediaStream();
         micDeviceId = null;
         // Only a request that included the microphone can answer the question
         // the mute button asks. A camera-only attempt failing says nothing
@@ -1606,7 +1706,12 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
         new Promise((resolve) => setTimeout(resolve, ICE_CONFIG_WAIT_MS)),
       ]);
     }
+    if (abandoned()) {
+      stream.getTracks().forEach((t) => t.stop());
+      return;
+    }
 
+    localStream = stream;
     inCall = true;
     callSession = newCallSession();
     cameraOn = localStream.getVideoTracks().length > 0;
@@ -1673,9 +1778,19 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
   const recoverLocalMedia = async () => {
     if (!inCall || !localStream || mediaUnavailableReason() || recoveringMedia) return;
 
+    // A device that is mid-way through being opened on purpose is not dead, it
+    // is arriving: unmuting, turning the camera on and flipping it all leave a
+    // moment with the intent set and no track yet. Recovering into that moment
+    // opened a second capture alongside the first - a mic held open that
+    // nothing would ever stop, or on a phone a camera request refused outright
+    // because the other one was already in use.
     const videoDead =
-      cameraOn && (localStream.getVideoTracks()[0]?.readyState ?? 'ended') === 'ended';
-    const audioDead = micOn && (localStream.getAudioTracks()[0]?.readyState ?? 'ended') === 'ended';
+      cameraOn &&
+      !cameraBusy &&
+      !switchingCamera &&
+      (localStream.getVideoTracks()[0]?.readyState ?? 'ended') === 'ended';
+    const audioDead =
+      micOn && !micBusy && (localStream.getAudioTracks()[0]?.readyState ?? 'ended') === 'ended';
     if (!videoDead && !audioDead) return;
     // Now that this runs on a timer as well as on tab focus, a device that is
     // simply not coming back - held by another app, unplugged - would otherwise
@@ -1684,35 +1799,56 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
     lastRecoveryAt = Date.now();
     recoveringMedia = true;
 
-    try {
-      // Same endpoint discipline as every other capture: without it a recovery
-      // reopens the mic through `default` and re-arms the OS ducking that the
-      // rest of this file exists to avoid. See captureAudio.
-      if (audioDead && !micDeviceId) micDeviceId = await preferredMicDeviceId();
+    // An `exact` device id that can no longer be satisfied - the headset or
+    // webcam was unplugged - fails every request that names it. Forget the pin
+    // so the next attempt goes to whatever is still connected, rather than
+    // asking for the missing device every five seconds for the rest of the call.
+    const unpinnable = (err: unknown) =>
+      err instanceof DOMException &&
+      (err.name === 'OverconstrainedError' || err.name === 'NotFoundError');
 
-      const fresh = await navigator.mediaDevices.getUserMedia({
-        video: videoDead ? cameraConstraints() : false,
-        audio: audioDead ? audioConstraints() : false,
-      });
-      if (!inCall || !localStream) {
-        fresh.getTracks().forEach((t) => t.stop());
-        return;
-      }
-      fresh.getTracks().forEach((track) => {
-        const stale = localStream!.getTracks().find((t) => t.kind === track.kind);
-        if (stale) localStream!.removeTrack(stale);
-        localStream!.addTrack(track);
-        if (track.kind === 'audio') {
-          peers.forEach((entry) => void entry.audioSender?.replaceTrack(track));
+    try {
+      // One kind at a time. Asked for together, a camera that another app has
+      // taken failed the request for the mic too, and someone whose webcam was
+      // grabbed by a second app went silent with it.
+      if (audioDead) {
+        // Same endpoint discipline as every other capture: without it a
+        // recovery reopens the mic through `default` and re-arms the OS ducking
+        // that the rest of this file exists to avoid. See captureAudio.
+        const track = await captureAudio();
+        if (track) {
+          // swapAudioTrack re-checks micOn: muted while this was resolving
+          // means the capture is closed again rather than put on the wire.
+          swapAudioTrack(track);
+          // Covers the recovery that had to go out unpinned, exactly as join()
+          // and reacquireMic() do.
+          void pinDedicatedMic();
         }
-      });
-      // Video goes through publishVideoTrack so a recovery mid-share doesn't
-      // replace the screen with the camera.
-      publishVideoTrack();
+      }
+
+      if (videoDead) {
+        try {
+          const fresh = await navigator.mediaDevices.getUserMedia({ video: cameraConstraints() });
+          const [track] = fresh.getVideoTracks();
+          // Hung up, or the camera turned off, while the request was resolving.
+          if (!track || !inCall || !localStream || !cameraOn || cameraBusy || switchingCamera) {
+            fresh.getTracks().forEach((t) => t.stop());
+          } else {
+            localStream.getVideoTracks().forEach((stale) => {
+              localStream!.removeTrack(stale);
+              stale.stop();
+            });
+            localStream.addTrack(track);
+            // Video goes through publishVideoTrack so a recovery mid-share
+            // doesn't replace the screen with the camera.
+            publishVideoTrack();
+          }
+        } catch (err) {
+          if (unpinnable(err)) videoDeviceId = null;
+          throw err;
+        }
+      }
       emitLocalState();
-      // Covers the recovery that had to go out unpinned, exactly as join() and
-      // reacquireMic() do.
-      if (audioDead) void pinDedicatedMic();
     } catch (err) {
       console.warn('[SyncFlix] Failed to recover camera/mic after backgrounding:', err);
     } finally {
@@ -1728,7 +1864,15 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
   }
 
   const leave = (opts?: { silent?: boolean }) => {
-    if (!inCall) return;
+    if (!inCall) {
+      // Hung up (or the room went away) before the join finished: call it off,
+      // and it releases whatever it captured when its await returns.
+      if (joining) {
+        joinAttempt += 1;
+        joining = false;
+      }
+      return;
+    }
     stopScreenShare();
     stopWatchdog();
     if (!opts?.silent) sendSignal('*', 'bye', null);
@@ -1777,10 +1921,11 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
   let micBusy = false;
 
   const releaseMic = () => {
-    const track = localStream?.getAudioTracks()[0];
-    if (!track || !localStream) return;
-    localStream.removeTrack(track);
-    track.stop();
+    if (!localStream) return;
+    localStream.getAudioTracks().forEach((track) => {
+      localStream!.removeTrack(track);
+      track.stop();
+    });
     // Emptying the sender rather than leaving a dead track in it: a stopped
     // track left on the wire is indistinguishable, to the far side, from one
     // that has simply gone silent.
@@ -1791,12 +1936,18 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
     const track = await captureAudio();
     if (!track) return false;
     // Hung up, or muted again, while the capture was resolving.
-    if (!inCall || !micOn) {
+    if (!inCall || !micOn || !localStream) {
       track.stop();
       return false;
     }
-    localStream?.addTrack(track);
-    peers.forEach((entry) => void entry.audioSender?.replaceTrack(track));
+    // Through swapAudioTrack rather than a bare addTrack, so a pinDedicatedMic
+    // that landed while this was resolving can't leave two captures open.
+    swapAudioTrack(track);
+    // Asking again succeeded, so whatever stopped the join getting a mic - a
+    // refused prompt since reversed in site settings, a mic plugged in since -
+    // no longer applies.
+    hasMediaPermission = true;
+    mediaError = null;
     reportMicSettings(track, `${track.label} (unmute)`);
     // The same follow-up join() does, and for the same reason: where the device
     // list wasn't readable in time, this is what moves the capture off `default`
@@ -1807,11 +1958,14 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
   };
 
   const toggleMic = () => {
-    if (!inCall || !localStream || micBusy) return;
-    // Joined receive-only: no mic was ever granted, so there is nothing to
-    // unmute and no point advertising one that isn't sending anything.
-    if (hasMediaPermission === false) return;
+    if (!inCall || !localStream) return;
 
+    // Muting always works, including while an unmute is still opening the
+    // device. It used to be ignored then, which is exactly what push-to-talk
+    // does with a quick tap of Space: the key went down (unmute, capture in
+    // flight), came up a few hundred milliseconds later (ignored as busy), and
+    // the mic was left open on everyone's speakers. The capture in flight sees
+    // micOn gone false when it lands and closes itself - see reacquireMic.
     if (micOn) {
       micOn = false;
       releaseMic();
@@ -1819,9 +1973,18 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
       return;
     }
 
+    // Nothing to ask for on a page that cannot capture at all. A join that was
+    // refused the mic is allowed to ask again, though: permission can be
+    // granted in site settings mid-call, or a mic plugged in, and the button
+    // silently doing nothing gave no way to find out. If it is still refused,
+    // the capture fails and the button falls back to muted, below.
+    if (mediaUnavailableReason()) return;
+
     micOn = true;
-    micBusy = true;
     emitLocalState(); // the button responds now, not when the device opens
+    // Already opening: it will honour micOn being back on when it lands.
+    if (micBusy) return;
+    micBusy = true;
     void reacquireMic()
       .then((ok) => {
         if (ok || !inCall) return;
@@ -1835,32 +1998,61 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
       });
   };
 
+  /**
+   * Turning the camera off closes it, for the same reason muting closes the mic.
+   *
+   * It used to set `enabled = false` and keep the capture open, so the camera's
+   * light stayed on for the whole of a call in which the button said it was off
+   * - the one thing a camera indicator exists to be trusted about - and a phone
+   * kept its camera powered through a two-hour film. Closing it costs a
+   * getUserMedia to turn it back on, which with permission already granted is a
+   * few hundred milliseconds, and the fixed transceivers mean the returning
+   * track goes in with replaceTrack and nothing renegotiates.
+   */
+  /** Set while the camera is being opened, so a double press can't open two. */
+  let cameraBusy = false;
+
+  const releaseCamera = () => {
+    if (!localStream) return;
+    localStream.getVideoTracks().forEach((track) => {
+      localStream!.removeTrack(track);
+      track.stop();
+    });
+    // Empties the senders - or, mid-share, leaves the screen where it is.
+    publishVideoTrack();
+  };
+
   const toggleCamera = async () => {
-    if (!inCall || !localStream) return;
+    if (!inCall || !localStream || cameraBusy || switchingCamera) return;
     if (cameraOn) {
-      localStream.getVideoTracks().forEach((track) => (track.enabled = false));
       cameraOn = false;
+      releaseCamera();
       emitLocalState();
       return;
     }
-    const existingTrack = localStream.getVideoTracks()[0];
-    if (existingTrack) {
-      existingTrack.enabled = true;
-      cameraOn = true;
-      emitLocalState();
-      return;
-    }
-    // First time turning the camera on this call (e.g. joined audio-only under
-    // the bandwidth safeguard, or permission was granted after joining).
-    // The video transceiver already exists on every connection, so dropping the
-    // track into it needs no renegotiation - and nothing can collide.
+    // The video transceiver already exists on every connection, so dropping
+    // the track into it needs no renegotiation - and nothing can collide.
     if (mediaUnavailableReason()) return;
+    cameraBusy = true;
     try {
       const videoStream = await navigator.mediaDevices.getUserMedia({
         video: cameraConstraints(),
       });
       const [track] = videoStream.getVideoTracks();
-      if (!track) return;
+      if (!track) {
+        videoStream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      // Hung up while the camera was opening. Left running, this capture would
+      // keep the camera lit with nothing on the call to show it or stop it.
+      if (!inCall || !localStream) {
+        track.stop();
+        return;
+      }
+      localStream.getVideoTracks().forEach((stale) => {
+        localStream!.removeTrack(stale);
+        stale.stop();
+      });
       localStream.addTrack(track);
       adoptFacing(track, { deviceId: videoDeviceId, facing: facingMode });
       // Goes through publishVideoTrack so enabling the camera mid-share stages
@@ -1872,6 +2064,13 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
       emitLocalState();
     } catch (err) {
       console.warn('[SyncFlix] Failed to enable camera:', err);
+      // A remembered camera that has since been unplugged fails `exact`
+      // outright; forget it so the next press opens whichever one is there.
+      if (err instanceof DOMException && err.name === 'OverconstrainedError') {
+        videoDeviceId = null;
+      }
+    } finally {
+      cameraBusy = false;
     }
   };
 
@@ -1909,8 +2108,17 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
     emitLocalState();
   };
 
+  /**
+   * Set while the share picker is open. A second press used to open a second
+   * picker, and the capture that resolved first was overwritten by the other -
+   * still running, with the browser's "sharing your screen" bar up for good and
+   * nothing left holding the track to stop it.
+   */
+  let pickingScreen = false;
+
   const startScreenShare = async () => {
-    if (!inCall || screenSharing || screenCaptureBlocker()) return;
+    if (!inCall || screenSharing || pickingScreen || screenCaptureBlocker()) return;
+    pickingScreen = true;
     try {
       const captured = await navigator.mediaDevices.getDisplayMedia(SCREEN_CONSTRAINTS);
       const [track] = captured.getVideoTracks();
@@ -1918,7 +2126,7 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
         captured.getTracks().forEach((t) => t.stop());
         return;
       }
-      if (!inCall) {
+      if (!inCall || screenSharing) {
         // Hung up while the picker was open.
         captured.getTracks().forEach((t) => t.stop());
         return;
@@ -1935,6 +2143,8 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
       if (!(err instanceof DOMException && err.name === 'NotAllowedError')) {
         console.warn('[SyncFlix] Screen share failed:', err);
       }
+    } finally {
+      pickingScreen = false;
     }
   };
 
@@ -1957,7 +2167,7 @@ export function createCallManager(channel: RealtimeChannel, localUserId: string)
   let switchingCamera = false;
 
   const switchCamera = async () => {
-    if (!inCall || !cameraOn || !localStream || switchingCamera) return;
+    if (!inCall || !cameraOn || !localStream || switchingCamera || cameraBusy) return;
     if (mediaUnavailableReason()) return;
 
     // Ask the track itself where it came from: after a recovery or a device

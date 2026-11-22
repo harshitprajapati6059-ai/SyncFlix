@@ -36,8 +36,10 @@ import { buildInviteLink } from '@/utils/roomCode';
  *
  * Below sm the bar carries what a phone actually needs in the moment: which
  * room this is, whether it is connected, and a way to get someone else in.
- * Everything else moves into an overflow menu. From sm up the original inline
- * layout is unchanged.
+ * Everything else moves into an overflow menu. From sm up the inline controls
+ * come back a breakpoint at a time (invite and help at md, your name at lg, the
+ * extension controls at xl): the full row needs ~1200px, and showing all of it
+ * from sm let the left half slide underneath the right one.
  */
 export default function RoomHeader() {
   const router = useRouter();
@@ -57,9 +59,12 @@ export default function RoomHeader() {
 
   useEffect(() => () => window.clearTimeout(codeResetTimer.current), []);
 
+  // replace, not push: the room is not somewhere Back should return to once
+  // you have left it. The room page also refuses to re-enter without a fresh
+  // join (see getRoomEntry), for the paths that still leave it in history.
   const handleLeave = () => {
     leaveRoom();
-    router?.push('/');
+    router?.replace('/');
   };
 
   /**
@@ -86,6 +91,10 @@ export default function RoomHeader() {
 
   const menuItemClass =
     'flex items-center gap-3 w-full px-3 py-3 rounded-lg text-sm text-left text-foreground hover:bg-muted transition-colors';
+
+  // Touch devices never get the extension controls, so everything they do get
+  // is inline from lg and the menu would have nothing left to offer there.
+  const menuHiddenFrom = isTouchDevice ? 'lg:hidden' : 'xl:hidden';
 
   return (
     <header className="pad-t-safe pad-x-safe border-b border-border bg-card shrink-0">
@@ -119,7 +128,7 @@ export default function RoomHeader() {
           </button>
 
           {/* sm and up: the original label + code + separate copy control. */}
-          <div className="hidden sm:flex items-center gap-1.5 min-w-0">
+          <div className="hidden sm:flex items-center gap-1.5 shrink-0">
             <span className="text-xs text-muted-foreground font-medium shrink-0">Room</span>
             <code className="font-mono text-sm font-semibold text-foreground tracking-widest bg-muted px-2 py-0.5 rounded-md shrink-0">
               {room?.code ?? '------'}
@@ -131,13 +140,14 @@ export default function RoomHeader() {
             url={inviteLink}
             code={room?.code ?? ''}
             size={13}
-            className="hidden sm:inline-flex text-xs text-muted-foreground hover:text-foreground shrink-0"
+            className="hidden md:inline-flex text-xs text-muted-foreground hover:text-foreground shrink-0"
           >
-            <span className="hidden md:inline">Copy invite link</span>
+            <span className="hidden xl:inline">Copy invite link</span>
           </InviteButton>
         </div>
 
-        {/* Right: status + actions */}
+        {/* Right: status + actions. Whatever has not arrived on the bar yet at
+            this width is in the overflow menu. */}
         <div className="flex items-center gap-1 sm:gap-3 shrink-0">
           <span className="hidden sm:inline-flex">
             <ConnectionDot status={connectionStatus} showLabel />
@@ -163,41 +173,44 @@ export default function RoomHeader() {
               <a
                 href="/downloads/syncflix-extension.zip"
                 download
-                className="hidden sm:inline-flex btn-ghost px-2.5 py-1.5 text-xs gap-1.5 text-muted-foreground hover:text-foreground"
+                className="hidden xl:inline-flex btn-ghost px-2.5 py-1.5 text-xs gap-1.5 text-muted-foreground hover:text-foreground"
                 title="Download the SyncFlix browser extension (load unpacked in chrome://extensions)"
               >
                 <Download size={13} />
-                <span className="hidden sm:inline">Extension</span>
+                <span>Extension</span>
               </a>
 
               <button
                 onClick={() => setShowInstallHelp(true)}
-                className="hidden sm:inline-flex btn-ghost px-2.5 py-1.5 text-xs gap-1.5 text-muted-foreground hover:text-foreground"
+                className="hidden xl:inline-flex btn-ghost px-2.5 py-1.5 text-xs gap-1.5 text-muted-foreground hover:text-foreground"
                 title="How to install the extension"
               >
                 <CircleHelp size={13} />
-                <span className="hidden sm:inline">How to install</span>
+                <span>How to install</span>
               </button>
             </>
           )}
 
           <button
             onClick={() => setShowUsageHelp(true)}
-            className="hidden sm:inline-flex btn-ghost px-2.5 py-1.5 text-xs gap-1.5 text-muted-foreground hover:text-foreground"
+            className="hidden md:inline-flex btn-ghost px-2.5 py-1.5 text-xs gap-1.5 text-muted-foreground hover:text-foreground"
             title="How to use SyncFlix"
           >
             <BookOpen size={13} />
-            <span className="hidden sm:inline">How to use</span>
+            <span>How to use</span>
           </button>
 
           {currentUser && (
             <>
-              <div className="h-4 w-px bg-border hidden sm:block" />
-              <div className="hidden sm:flex items-center gap-2">
-                <span className="text-xs text-muted-foreground font-medium">
-                  {currentUser?.username}
+              <div className="h-4 w-px bg-border hidden lg:block" />
+              <div className="hidden lg:flex items-center gap-2">
+                <span
+                  className="text-xs text-muted-foreground font-medium truncate max-w-[9rem]"
+                  title={currentUser.username}
+                >
+                  {currentUser.username}
                 </span>
-                <RoleBadge role={currentUser?.role} size="sm" />
+                <RoleBadge role={currentUser.role} size="sm" />
               </div>
             </>
           )}
@@ -210,14 +223,14 @@ export default function RoomHeader() {
             title="Leave room"
           >
             <LogOut size={13} />
-            <span className="hidden sm:inline">Leave</span>
+            <span>Leave</span>
           </button>
 
-          {/* Phone: everything above, one level down. */}
+          {/* Everything that has not fit on the bar yet, one level down. */}
           <button
             ref={menuBtn}
             onClick={() => setMenuOpen((open) => !open)}
-            className="sm:hidden btn-ghost tap-44 p-2 rounded-lg text-muted-foreground"
+            className={`${menuHiddenFrom} btn-ghost tap-44 p-2 sm:p-1 rounded-lg text-muted-foreground`}
             aria-label="Room menu"
             aria-expanded={menuOpen}
           >
@@ -255,6 +268,31 @@ export default function RoomHeader() {
           <Link2 size={16} className="text-muted-foreground shrink-0" />
           Copy invite link
         </button>
+
+        {!isTouchDevice && (
+          <>
+            <a
+              href="/downloads/syncflix-extension.zip"
+              download
+              className={menuItemClass}
+              onClick={() => setMenuOpen(false)}
+            >
+              <Download size={16} className="text-muted-foreground shrink-0" />
+              Download extension
+            </a>
+
+            <button
+              className={menuItemClass}
+              onClick={() => {
+                setMenuOpen(false);
+                setShowInstallHelp(true);
+              }}
+            >
+              <CircleHelp size={16} className="text-muted-foreground shrink-0" />
+              How to install
+            </button>
+          </>
+        )}
 
         <button
           className={menuItemClass}

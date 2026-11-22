@@ -21,6 +21,7 @@ export default function PlaybackPanel() {
     playbackState,
     syncState,
     room,
+    users,
     hostVideo,
     videoMismatch,
     amHost,
@@ -275,9 +276,11 @@ export default function PlaybackPanel() {
             </code>
           </div>
           <div className="flex justify-between items-center text-xs">
-            <span className="text-muted-foreground">Created</span>
+            {/* The earliest arrival still here, not this tab's own join time -
+                which is all room.createdAt is, and reset on every reload. */}
+            <span className="text-muted-foreground">Open since</span>
             <span className="font-mono-data text-foreground text-[11px]">
-              {relativeTime(room?.createdAt ?? new Date()?.toISOString())}
+              {relativeTime(users[0]?.joinedAt ?? room?.createdAt ?? new Date().toISOString())}
             </span>
           </div>
           <div className="flex justify-between items-center text-xs">

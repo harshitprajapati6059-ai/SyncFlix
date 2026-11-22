@@ -31,9 +31,7 @@
  * stays pending until the player actually arrives (or the attempt times out).
  */
 
-import { netflixAdapter } from './adapters/netflix';
-import { primeVideoAdapter } from './adapters/primevideo';
-import { youtubeAdapter } from './adapters/youtube';
+import { adapterForHost } from './adapters/index';
 import type { PlatformAdapter } from './adapters/types';
 import {
   PLAYER_PORT,
@@ -41,9 +39,6 @@ import {
   type SyncEventEnvelope,
   type SyncEventType,
 } from './messages';
-
-// One adapter per platform (project rule).
-const ADAPTERS: PlatformAdapter[] = [youtubeAdapter, netflixAdapter, primeVideoAdapter];
 
 /**
  * Used only if the manifest injects us somewhere no adapter claims - i.e. the
@@ -58,7 +53,7 @@ const INERT_ADAPTER: PlatformAdapter = {
   onNavigation: () => undefined,
 };
 
-const adapter = ADAPTERS.find((a) => a.matches(location.hostname)) ?? INERT_ADAPTER;
+const adapter = adapterForHost(location.hostname) ?? INERT_ADAPTER;
 
 const RECONNECT_DELAY_MS = 1000;
 const VIDEO_POLL_MS = 1000;
@@ -199,7 +194,7 @@ function isRemoteTarget(position: number): boolean {
 }
 
 // ─── Ad breaks ───────────────────────────────────────────────────────────────
-// Ad-supported platforms (Prime Video) play ads on the same element under a
+// Ad-supported platforms (YouTube, Netflix, Prime Video) play ads on the same element under a
 // different timeline. A position measured mid-ad means nothing to the room, so
 // the engine goes quiet for the duration: it neither reports nor applies.
 
@@ -492,6 +487,13 @@ function checkVideo(): void {
     if (video) detach(video);
     video = found;
     if (video) attach(video);
+  } else if (video) {
+    // Same element, new content (YouTube autoplay, Netflix next episode): a seek
+    // still pending, or a position the room sent, belongs to the old timeline.
+    lastTime = video.currentTime;
+    pendingSeek = null;
+    remoteTarget = null;
+    endNudge(video);
   }
   currentVideo = info;
   announceAttachment();
@@ -507,7 +509,12 @@ window.setInterval(checkVideo, VIDEO_POLL_MS);
 window.setInterval(() => {
   pollAdState();
   if (!video || adBreak()) return;
-  sendSync('POSITION_UPDATE', { currentTime: video.currentTime, playing: !video.paused });
+  sendSync('POSITION_UPDATE', {
+    currentTime: video.currentTime,
+    playing: !video.paused,
+    // The room's Playback panel shows a length only if someone reports one.
+    duration: Number.isFinite(video.duration) && video.duration > 0 ? video.duration : undefined,
+  });
 }, POSITION_REPORT_MS);
 
 connect();

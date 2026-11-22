@@ -69,6 +69,54 @@ interface Props {
   registerEl: (id: string, el: HTMLDivElement | null) => void;
 }
 
+/**
+ * Web links in a run of plain text.
+ *
+ * http(s) only, so a `javascript:` or `data:` string can never become a link;
+ * React escapes everything else as text. Trailing punctuation is left out of
+ * the match, since "see https://example.com." means the URL without the dot.
+ */
+const LINK = /\bhttps?:\/\/[^\s<>"]+[^\s<>".,:;!?'")\]}]/gi;
+
+function LinkifiedText({ text, isSelf }: { text: string; isSelf: boolean }) {
+  const parts = useMemo(() => {
+    const out: { text: string; href?: string }[] = [];
+    let last = 0;
+    for (const match of text.matchAll(LINK)) {
+      const at = match.index ?? 0;
+      if (at > last) out.push({ text: text.slice(last, at) });
+      out.push({ text: match[0], href: match[0] });
+      last = at + match[0].length;
+    }
+    if (last < text.length) out.push({ text: text.slice(last) });
+    return out;
+  }, [text]);
+
+  return (
+    <>
+      {parts.map((part, i) =>
+        part.href ? (
+          <a
+            key={`link-${i}`}
+            href={part.href}
+            target="_blank"
+            rel="noopener noreferrer nofollow"
+            // Long URLs have no natural break points; without this one would
+            // push the bubble past the edge of a narrow chat column.
+            className={`underline underline-offset-2 [overflow-wrap:anywhere] ${
+              isSelf ? 'text-primary-foreground' : 'text-primary'
+            }`}
+          >
+            {part.text}
+          </a>
+        ) : (
+          <AppleEmojiText key={`txt-${i}`} text={part.text} size={14} />
+        )
+      )}
+    </>
+  );
+}
+
 /** Message text with @mentions picked out from the plain runs around them. */
 function MessageBody({
   text,
@@ -86,7 +134,7 @@ function MessageBody({
     <>
       {segments.map((segment, i) =>
         segment.type === 'text' ? (
-          <AppleEmojiText key={`seg-${i}`} text={segment.text} size={14} />
+          <LinkifiedText key={`seg-${i}`} text={segment.text} isSelf={isSelf} />
         ) : (
           <span
             key={`seg-${i}`}
@@ -106,7 +154,14 @@ function MessageBody({
   );
 }
 
-export default function ChatMessageRow({
+/**
+ * Memoised: the room context changes every second while anything is playing,
+ * and without this every message in a long chat re-rendered on each tick.
+ * Every prop the panel passes is stable between messages arriving.
+ */
+export default React.memo(ChatMessageRow);
+
+function ChatMessageRow({
   message,
   isSelf,
   myUserId,

@@ -52,10 +52,14 @@ import {
   sendSyncEventToExtension,
   sendHostVideoToExtension,
   sendRoomInfoToExtension,
+  forgetRoomInExtension,
 } from '@/services/extensionBridge';
 import {
-  getSessionIdentity,
+  claimSessionIdentity,
+  refreshIdentityClaim,
+  releaseIdentityClaim,
   clearRoomSession,
+  getRoomHostSeq,
   setRoomHostSeq,
   setRoomHostOnly,
   type SessionIdentity,
@@ -148,6 +152,23 @@ interface RoomContextValue extends RoomContextState {
   // ─── In-page player plumbing ───────────────────────────────────────────────
   /** Declare the video the in-page player holds (null tears the player down). */
   setInPageVideo: (videoId: string | null) => void;
+  /**
+   * Declare a local file as the in-page player's source.
+   *
+   * Separate from `setInPageVideo` because the two sources carry different
+   * identities: a YouTube id resolves to a URL anyone can open, while a local
+   * id only ever answers "are we watching the same thing?" - there is no URL to
+   * hand a viewer, and the platform label the room shows differs too.
+   */
+  setInPageLocal: (videoId: string | null, title: string | null) => void;
+  /**
+   * Take the room off its video - the host's "Change video". Host-only.
+   *
+   * Separate from tearing a player down, which no longer says anything to the
+   * room: a host closing the player, switching source or reloading the page
+   * leaves the room on its video, and only this clears it for everyone.
+   */
+  clearRoomVideo: () => void;
   /**
    * Report the in-page player's real position. Updates local state only - the
    * host's heartbeat interval is what puts it on the wire, exactly as with the
@@ -319,24 +340,175 @@ const MAX_LIVE_REACTIONS = 30;
 
 /** Drift (seconds) beyond which a viewer is considered out of sync. */
 const DRIFT_DESYNC_THRESHOLD = 1.5;
-/** A player report older than this is assumed dead rather than aged forward. */
-const REPORT_STALE_MS = 5000;
+/**
+ * How long a player report may be aged forward. The extension reports once a
+ * second, so a report older than this means reports have *stopped*, not that
+ * one is late - and the commonest reason is an ad break, during which the
+ * extension goes quiet on purpose (the element is on the ad's timeline).
+ */
+const REPORT_FRESH_MS = 2500;
+
+/**
+ * How long after a play/pause/seek the host trusts that event over what its
+ * player reports. Covers one extension report period (1s) plus slack: the
+ * report sitting in lastPlayerReport when a viewer's PAUSE lands was taken
+ * before the pause, and heartbeating it said "playing" to the whole room - which
+ * resumed everyone for a beat right after they paused.
+ */
+const CONTROL_HOLD_MS = 1500;
+
+/**
+ * How long after a play/pause/seek a viewer ignores host heartbeats. One sent
+ * by the host before the event reached it can arrive after the event, and
+ * applying it undid the event: a pause briefly resumed, a seek was dragged back.
+ * Network transit is all it has to cover - the host side is CONTROL_HOLD_MS.
+ */
+const CONTROL_SETTLE_MS = 1000;
+
+/**
+ * How long a client that has just (re)joined waits for the room to say where
+ * playback is before it concludes nobody knows. The host publishes nothing
+ * until then: a reloaded host heartbeating its empty new page is what reset
+ * every viewer to 0:00, paused, and made the room forget its video.
+ */
+const STATE_ADOPT_TIMEOUT_MS = 1500;
+/**
+ * Upper bound on a viewer's random delay before answering a STATE_REQUEST, so
+ * a full room answers once rather than all at the same moment. The host, the
+ * best source there is, answers without waiting.
+ */
+const STATE_REPLY_JITTER_MS = 300;
+/**
+ * How close (seconds) a host's own player must come to the room's clock, in
+ * the same play state, before it is trusted to drive the room again.
+ */
+const FOLLOW_CONVERGED_S = 1;
+
+/** Where the host's last known playback is kept, per room, across a reload. */
+const PLAYBACK_SNAPSHOT_PREFIX = 'syncflix_playback:';
+
+/**
+ * The room's playback as a running clock: where it was at `at`, and whether
+ * it has been moving since.
+ */
+interface RoomClock {
+  currentTime: number;
+  playing: boolean;
+  rate: number;
+  at: number;
+}
+
+/** A RoomClock read at this instant. */
+function clockTime(clock: RoomClock): number {
+  if (!clock.playing) return clock.currentTime;
+  return clock.currentTime + ((Date.now() - clock.at) / 1000) * (clock.rate || 1);
+}
+
+/** The local playback state as a running clock, from when it was last updated. */
+function clockFromPlayback(pb: PlaybackState): RoomClock {
+  const at = Date.parse(pb.lastUpdated);
+  return {
+    currentTime: pb.currentTime,
+    playing: pb.playing,
+    rate: pb.playbackRate,
+    at: Number.isFinite(at) ? at : Date.now(),
+  };
+}
+
+/**
+ * Everything a newcomer needs to pick the room up mid-stream. Sent in answer
+ * to STATE_REQUEST, and the same shape is what the host keeps in
+ * sessionStorage for the case where nobody is left to ask.
+ */
+interface RoomSnapshot {
+  videoId: string | null;
+  videoUrl: string | null;
+  platform: string | null;
+  currentTime: number;
+  playing: boolean;
+  rate: number;
+  duration: number;
+}
+
+/** Validates a snapshot off the wire or out of storage. Both are untrusted. */
+function readSnapshot(raw: unknown): RoomSnapshot | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const s = raw as Record<string, unknown>;
+  if (typeof s.currentTime !== 'number' || !Number.isFinite(s.currentTime)) return null;
+  const str = (value: unknown) => (typeof value === 'string' && value ? value : null);
+  return {
+    videoId: str(s.videoId),
+    videoUrl: str(s.videoUrl),
+    platform: str(s.platform),
+    currentTime: Math.max(0, s.currentTime),
+    playing: s.playing === true,
+    rate: typeof s.rate === 'number' && s.rate > 0 ? s.rate : 1,
+    duration: typeof s.duration === 'number' && s.duration > 0 ? s.duration : 0,
+  };
+}
+
+function loadPlaybackSnapshot(roomCode: string): RoomSnapshot | null {
+  try {
+    const raw = sessionStorage.getItem(PLAYBACK_SNAPSHOT_PREFIX + roomCode);
+    return raw ? readSnapshot(JSON.parse(raw)) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** null forgets it - the room has no video any more, so there is nothing to resume. */
+function savePlaybackSnapshot(roomCode: string, snapshot: RoomSnapshot | null): void {
+  try {
+    const key = PLAYBACK_SNAPSHOT_PREFIX + roomCode;
+    if (snapshot?.videoId) sessionStorage.setItem(key, JSON.stringify(snapshot));
+    else sessionStorage.removeItem(key);
+  } catch {
+    // Storage blocked or full: a reload alone in the room starts over, as before.
+  }
+}
+
+/** A timestamped position report from whichever player is local. */
+interface PlayerReport {
+  currentTime: number;
+  playing: boolean;
+  at: number;
+}
 
 /**
  * Age a timestamped player report forward to now, so the host broadcasts where
  * its video *is* rather than where it was when the report arrived. Both clocks
  * involved are this machine's, so no cross-device clock skew enters here.
- * Returns null when there's no usable report.
+ *
+ * A report that has stopped arriving is not extrapolated. Running the host's
+ * clock on through its ad break had every viewer racing ahead of a host who
+ * wasn't moving, then snapping back when the ad ended. Instead the room holds
+ * at the host's last real position, paused - viewers wait out the ad with them,
+ * and the first report after it resumes everyone together.
  */
 function agedPlayerReport(
-  report: { currentTime: number; playing: boolean; at: number } | null,
+  report: PlayerReport | null,
   rate: number
 ): { currentTime: number; playing: boolean } | null {
   if (!report) return null;
   const age = Date.now() - report.at;
-  if (age > REPORT_STALE_MS) return null;
+  if (age > REPORT_FRESH_MS) return { currentTime: report.currentTime, playing: false };
   if (!report.playing) return { currentTime: report.currentTime, playing: false };
   return { currentTime: report.currentTime + (age / 1000) * (rate || 1), playing: true };
+}
+
+/** A play/pause/seek/speed change, as last applied here. See CONTROL_HOLD_MS. */
+interface ControlMark {
+  /** Where the event put the video, or null if it said nothing about position. */
+  currentTime: number | null;
+  /** Whether the event left it playing, or null if it said nothing about that. */
+  playing: boolean | null;
+  at: number;
+}
+
+/** Reads a playback rate off a PLAYBACK_SPEED payload, under either key in use. */
+function readRate(payload: Record<string, unknown>): number | undefined {
+  const rate = typeof payload.rate === 'number' ? payload.rate : payload.playbackRate;
+  return typeof rate === 'number' && rate > 0 ? rate : undefined;
 }
 
 const INITIAL_PLAYBACK: PlaybackState = {
@@ -373,7 +545,12 @@ const INITIAL_EXTENSION: ExtensionState = {
 
 const INITIAL_HOST_VIDEO: HostVideo = { videoId: null, videoUrl: null };
 
-const INITIAL_IN_PAGE: InPagePlayerState = { active: false, videoId: null, videoUrl: null };
+const INITIAL_IN_PAGE: InPagePlayerState = {
+  active: false,
+  videoId: null,
+  videoUrl: null,
+  source: 'youtube',
+};
 
 // Monotonic id source for event-log entries and chat messages. The previous
 // ids were derived from list length, which repeats once the log is capped -
@@ -389,7 +566,15 @@ const nextId = (prefix: string) => `${prefix}-${++seq}`;
  * there. Namespacing the counter by the sender's userId makes it unique room-wide
  * without a server to hand out ids.
  */
-const nextMessageId = (userId: string) => `${userId}:${++seq}`;
+/**
+ * Sets this document's message ids apart from every other document's under the
+ * same userId. The counter restarts at 1 on every page load, and the docked
+ * sidebar shares the room tab's userId outright, so `userId:seq` alone repeated:
+ * a reload's first message took the id of the one before it, and a reaction or
+ * delete aimed at either landed on both.
+ */
+const DOCUMENT_NONCE = Math.random().toString(36).slice(2, 8);
+const nextMessageId = (userId: string) => `${userId}:${DOCUMENT_NONCE}:${++seq}`;
 
 /** How much of the original a reply quotes. Enough to recognise, not to re-read. */
 const REPLY_PREVIEW_LENGTH = 120;
@@ -472,11 +657,49 @@ export function RoomProvider({
   // Anonymous identity for this tab. Role prefers what Create/Join stored;
   // falls back to the URL-derived isHost hint. An override (the docked sidebar)
   // wins outright - it is continuing someone's existing seat, not taking a new one.
+  // claimSessionIdentity rather than the stored identity as-is: a duplicated
+  // tab arrives holding a copy of this tab's sessionStorage, and must not walk
+  // into the room on the same seat. See utils/session.
   const identity = useMemo(
-    () => identityOverride ?? getSessionIdentity(isHost ? 'host' : 'viewer'),
+    () => identityOverride ?? claimSessionIdentity(isHost ? 'host' : 'viewer'),
     [identityOverride, isHost]
   );
   const role: UserRole = identity.role;
+
+  // Keep the claim on our seat fresh while we hold it, and give it up the
+  // moment this document goes - before the one replacing it on a reload looks.
+  // The sidebar runs on someone else's claim (and in partitioned storage that
+  // could not see it anyway), so it neither holds nor checks one.
+  useEffect(() => {
+    if (identityOverride) return;
+    const userId = identity.userId;
+    let live = true;
+    refreshIdentityClaim(userId);
+    // A worker tick, so the claim survives a hidden tab's throttled timers.
+    const ticker = createBackgroundTicker(1000, () => {
+      if (live) refreshIdentityClaim(userId);
+    });
+    const onPageHide = () => {
+      // `live` stops a tick that lands between pagehide and unload from
+      // re-writing the claim, which would make our own reload look like a copy.
+      live = false;
+      releaseIdentityClaim(userId);
+    };
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (!event.persisted) return; // restored from the back/forward cache
+      live = true;
+      refreshIdentityClaim(userId);
+    };
+    window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('pageshow', onPageShow);
+    return () => {
+      live = false;
+      ticker.stop();
+      window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('pageshow', onPageShow);
+      releaseIdentityClaim(userId);
+    };
+  }, [identity.userId, identityOverride]);
 
   const [room] = useState<Room>({
     id: `room:${code}`,
@@ -620,6 +843,27 @@ export function RoomProvider({
   extensionRef.current = extensionState;
   const inPageRef = useRef<InPagePlayerState>(INITIAL_IN_PAGE);
   inPageRef.current = inPagePlayer;
+  const hostVideoRef = useRef<HostVideo>(INITIAL_HOST_VIDEO);
+  hostVideoRef.current = hostVideo;
+
+  /**
+   * The room's clock, while the host's own player is not the one to read it
+   * from - and the fix for a host reload resetting the whole room.
+   *
+   * Set whenever the host holds the room's video without a player on it that
+   * has caught up: just after a reload (adopted from the room, or from
+   * sessionStorage when alone), with the player closed, or with a player
+   * freshly opened on it and still sitting at 0:00. While set, the heartbeat
+   * runs off this instead of the player, and the host's player is steered onto
+   * it exactly as a viewer's is. Cleared the moment that player has caught up,
+   * or the host does something deliberate.
+   */
+  const followRef = useRef<RoomClock | null>(null);
+  /**
+   * Whether this client has heard where the room's playback is - or waited long
+   * enough to conclude there is nothing to hear. The heartbeat waits for it.
+   */
+  const [roomStateKnown, setRoomStateKnown] = useState(false);
   // Read by toggleReaction to work out whether we're adding or removing, without
   // deciding that inside a state updater (which React may run more than once).
   const chatMessagesRef = useRef<ChatMessage[]>([]);
@@ -663,9 +907,111 @@ export function RoomProvider({
   // second from another tab. Timestamping each report lets the heartbeat age it
   // forward instead of broadcasting a position up to a full second old, which
   // had every viewer being corrected backwards on every tick.
-  const lastPlayerReport = useRef<{ currentTime: number; playing: boolean; at: number } | null>(
-    null
-  );
+  const lastPlayerReport = useRef<PlayerReport | null>(null);
+
+  // The last play/pause/seek/speed change applied here, sent or received. The
+  // host's heartbeat defers to it for CONTROL_HOLD_MS; a viewer ignores the
+  // host's heartbeat for CONTROL_SETTLE_MS after it.
+  const lastControl = useRef<ControlMark | null>(null);
+  const noteControl = useCallback((type: SyncEventType, payload: Record<string, unknown>) => {
+    const num = (value: unknown) => (typeof value === 'number' ? value : null);
+    lastControl.current = {
+      currentTime: type === 'SEEK' ? num(payload.to) : num(payload.currentTime),
+      playing: type === 'PLAY' ? true : type === 'PAUSE' ? false : null,
+      at: Date.now(),
+    };
+  }, []);
+
+  /**
+   * Our own best estimate of where the local video is right now, for measuring
+   * drift against the host. The state mirror is up to a report period stale;
+   * comparing against it read a perfectly synced viewer as up to a second
+   * behind, and showed "syncing" on a room that wasn't drifting at all.
+   *
+   * Null when no player here is on the room's video - not mounted, not ready
+   * yet, or holding something else. Falling back to the state mirror then
+   * compared the host's position with a copy of itself, and a late joiner
+   * staring at a black, unstarted player was told it was "In Sync".
+   */
+  const sampleLocalPlayer = useCallback((): { currentTime: number; playing: boolean } | null => {
+    const roomVideo = hostVideoRef.current.videoId;
+    // No room video, nothing to measure against.
+    if (!roomVideo) return null;
+    const inPage = inPageRef.current;
+    if (inPage.active) {
+      if (inPage.videoId !== roomVideo) return null;
+      return positionSampler.current?.() ?? null;
+    }
+    const ext = extensionRef.current;
+    if (ext.status !== 'connected') return null;
+    if (ext.videoId && ext.videoId !== roomVideo) return null;
+    return agedPlayerReport(lastPlayerReport.current, playbackRef.current.playbackRate);
+  }, []);
+
+  /**
+   * Where the room is right now, as this client best knows it. What the host
+   * heartbeats, and what anyone answers a STATE_REQUEST with.
+   */
+  const sampleRoomPosition = useCallback((): { currentTime: number; playing: boolean } => {
+    const follow = followRef.current;
+    if (follow) return { currentTime: clockTime(follow), playing: follow.playing };
+    const pb = playbackRef.current;
+    // Prefer a position sampled right now over the throttled state mirror.
+    const live = sampleLocalPlayer();
+    let currentTime = live?.currentTime ?? pb.currentTime;
+    let playing = live?.playing ?? pb.playing;
+
+    // Just after a play/pause/seek, the event is the better source: the
+    // player's own reading may predate it. See CONTROL_HOLD_MS.
+    const control = lastControl.current;
+    const sinceControl = control ? Date.now() - control.at : Infinity;
+    if (control && sinceControl < CONTROL_HOLD_MS) {
+      if (control.playing !== null) playing = control.playing;
+      if (control.currentTime !== null) {
+        currentTime =
+          control.currentTime + (playing ? (sinceControl / 1000) * (pb.playbackRate || 1) : 0);
+      }
+    }
+    return { currentTime, playing };
+  }, [sampleLocalPlayer]);
+
+  /** The room as a snapshot, for a newcomer or for sessionStorage. */
+  const snapshotRoom = useCallback((): RoomSnapshot => {
+    const pb = playbackRef.current;
+    const video = hostVideoRef.current;
+    return {
+      ...sampleRoomPosition(),
+      videoId: video.videoId,
+      videoUrl: video.videoUrl,
+      platform: pb.platform,
+      rate: followRef.current?.rate ?? pb.playbackRate,
+      duration: pb.duration,
+    };
+  }, [sampleRoomPosition]);
+
+  // Hand a remote event to whichever player owns playback here. Both paths are
+  // offered every event: at most one of them is ever mounted, and each applies
+  // its own video-identity check before acting.
+  const deliverRemote = useCallback((event: SyncEventType, payload: Record<string, unknown>) => {
+    // Forward to the extension only when the event was recorded on the same
+    // video our player tab is showing. Applying another video's timeline is
+    // what caused e.g. "their video ended → ours seeked to 0:00".
+    const remoteVid = typeof payload.videoId === 'string' ? payload.videoId : null;
+    const localVid = extensionRef.current.videoId;
+    if (!remoteVid || !localVid || remoteVid === localVid) sendSyncEventToExtension(event, payload);
+    remoteSyncHandlers.current.forEach((handler) => handler(event, payload));
+  }, []);
+
+  // The highest host grant this client has ever seen, present or not. A new
+  // grant must outrank them all: counting only who is in the room right now
+  // let a transfer reuse the seq of a host who had dropped out, and when that
+  // host came back the tie went to whichever userId sorted first.
+  const maxSeenHostSeq = useRef(getRoomHostSeq(code));
+  useEffect(() => {
+    presenceUsers.forEach((u) => {
+      if ((u.hostSeq ?? 0) > maxSeenHostSeq.current) maxSeenHostSeq.current = u.hostSeq ?? 0;
+    });
+  }, [presenceUsers]);
 
   // True when our player tab is on a different video than the host's.
   const videoMismatch =
@@ -676,14 +1022,18 @@ export function RoomProvider({
   const mismatchRef = useRef(false);
   mismatchRef.current = videoMismatch;
 
-  const currentUser: PresenceUser | null = roster.find((u) => u.userId === identity.userId) ?? {
-    userId: identity.userId,
-    username: identity.username,
-    role: amHost ? 'host' : 'viewer',
-    connected: connectionStatus === 'connected',
-    joinedAt: room.createdAt,
-    lastSeen: new Date().toISOString(),
-  };
+  const currentUser = useMemo<PresenceUser | null>(
+    () =>
+      roster.find((u) => u.userId === identity.userId) ?? {
+        userId: identity.userId,
+        username: identity.username,
+        role: amHost ? 'host' : 'viewer',
+        connected: connectionStatus === 'connected',
+        joinedAt: room.createdAt,
+        lastSeen: new Date().toISOString(),
+      },
+    [roster, identity.userId, identity.username, amHost, connectionStatus, room.createdAt]
+  );
 
   // Append to the event log (newest first, capped).
   const logEvent = useCallback(
@@ -773,8 +1123,56 @@ export function RoomProvider({
       );
     });
 
+    // ─── Picking the room up on arrival ──────────────────────────────────────
+    // Asked once, on the first join: a reconnect later on still has its player
+    // and its state, and is better placed to answer than to ask.
+    let askedRoomState = false;
+    let stateRequestId: string | null = null;
+    let adoptTimer: ReturnType<typeof setTimeout> | null = null;
+    /** Requests some other member has already answered, so we need not. */
+    const answeredRequests = new Set<string>();
+
+    const adoptRoomState = (snapshot: RoomSnapshot | null) => {
+      if (adoptTimer !== null) clearTimeout(adoptTimer);
+      adoptTimer = null;
+      stateRequestId = null;
+      if (snapshot?.videoId) {
+        setHostVideo({ videoId: snapshot.videoId, videoUrl: snapshot.videoUrl });
+        setPlaybackState((prev) => ({
+          ...prev,
+          currentTime: snapshot.currentTime,
+          playing: snapshot.playing,
+          status: snapshot.playing ? 'playing' : 'paused',
+          playbackRate: snapshot.rate,
+          duration: snapshot.duration,
+          platform: snapshot.platform ?? prev.platform,
+          lastUpdated: new Date().toISOString(),
+        }));
+        // Only acted on if we turn out to be the host - see followRef.
+        followRef.current = {
+          currentTime: snapshot.currentTime,
+          playing: snapshot.playing,
+          rate: snapshot.rate,
+          at: Date.now(),
+        };
+      }
+      setRoomStateKnown(true);
+    };
+
+    const requestRoomState = () => {
+      askedRoomState = true;
+      stateRequestId = `${identity.userId}:${Date.now().toString(36)}`;
+      channel.broadcast('STATE_REQUEST', { reqId: stateRequestId });
+      adoptTimer = setTimeout(() => {
+        // Nobody answered: we are alone, or nobody here knows of a video. A
+        // host reloading on their own resumes where this tab last had it.
+        adoptRoomState(loadPlaybackSnapshot(code));
+      }, STATE_ADOPT_TIMEOUT_MS);
+    };
+
     channel.onStatusChange((status) => {
       setConnectionStatus(status);
+      if (status === 'connected' && !askedRoomState) requestRoomState();
     });
 
     channel.onPresenceChange((incoming) => {
@@ -792,30 +1190,45 @@ export function RoomProvider({
       }));
     };
 
-    // Forward a remote event to the extension only when it was recorded on the
-    // same video our player tab is showing. Applying another video's timeline
-    // is what caused e.g. "their video ended → ours seeked to 0:00".
-    const forwardToExtension = (event: SyncEventType, payload: Record<string, unknown>) => {
-      const remoteVid = typeof payload.videoId === 'string' ? payload.videoId : null;
-      const localVid = extensionRef.current.videoId;
-      if (remoteVid && localVid && remoteVid !== localVid) return;
-      sendSyncEventToExtension(event, payload);
-    };
-
-    // Hand a remote event to whichever player owns playback here. Both paths are
-    // offered every event: at most one of them is ever mounted, and each applies
-    // its own video-identity check before acting.
-    const deliverRemote = (event: SyncEventType, payload: Record<string, unknown>) => {
-      forwardToExtension(event, payload);
-      remoteSyncHandlers.current.forEach((handler) => handler(event, payload));
+    /**
+     * Fold a play/pause/seek/speed change into the room clock the host is
+     * following, if it is following one. The host's own deliberate action
+     * ends the follow instead: it is the host taking the room back, from
+     * wherever their player now is.
+     */
+    const steerFollow = (type: SyncEventType, payload: Record<string, unknown>, userId: string) => {
+      const follow = followRef.current;
+      if (!follow || !amHostRef.current) return;
+      if (userId === identity.userId) {
+        followRef.current = null;
+        return;
+      }
+      const num = (value: unknown) => (typeof value === 'number' ? value : null);
+      const at = type === 'SEEK' ? num(payload.to) : num(payload.currentTime);
+      followRef.current = {
+        currentTime: at ?? clockTime(follow),
+        playing: type === 'PLAY' ? true : type === 'PAUSE' ? false : follow.playing,
+        rate: type === 'PLAYBACK_SPEED' ? (readRate(payload) ?? follow.rate) : follow.rate,
+        at: Date.now(),
+      };
     };
 
     // Track which video the host is on, learned from their stamped events.
-    const noteHostVideo = (userId: string, payload: Record<string, unknown>) => {
+    const noteHostVideo = (
+      userId: string,
+      payload: Record<string, unknown>,
+      fromHeartbeat = false
+    ) => {
       if (userId !== hostIdRef.current || userId === identity.userId) return;
       const videoId = typeof payload.videoId === 'string' ? payload.videoId : null;
       const videoUrl = typeof payload.videoUrl === 'string' ? payload.videoUrl : null;
-      if (!videoId && !videoUrl) return;
+      // Only the heartbeat states the host's video outright: it is stamped from
+      // whichever player the host is running, null meaning "none". A null there
+      // is news (the host pressed "Change video", or closed their player) and
+      // must clear what viewers hold, or they stay on the old video for good.
+      // A control event's null stamp can just mean its sender's extension
+      // hasn't identified the video yet, so it says nothing either way.
+      if (!videoId && !videoUrl && !fromHeartbeat) return;
       setHostVideo((prev) =>
         prev.videoId === videoId && prev.videoUrl === videoUrl ? prev : { videoId, videoUrl }
       );
@@ -823,6 +1236,8 @@ export function RoomProvider({
 
     channel.subscribe('PLAY', (payload, userId, username) => {
       if (!controlAllowed(userId)) return;
+      noteControl('PLAY', payload);
+      steerFollow('PLAY', payload, userId);
       applyPlayback(
         {
           playing: true,
@@ -839,6 +1254,8 @@ export function RoomProvider({
 
     channel.subscribe('PAUSE', (payload, userId, username) => {
       if (!controlAllowed(userId)) return;
+      noteControl('PAUSE', payload);
+      steerFollow('PAUSE', payload, userId);
       applyPlayback(
         {
           playing: false,
@@ -854,6 +1271,8 @@ export function RoomProvider({
 
     channel.subscribe('SEEK', (payload, userId, username) => {
       if (!controlAllowed(userId)) return;
+      noteControl('SEEK', payload);
+      steerFollow('SEEK', payload, userId);
       applyPlayback(
         { currentTime: typeof payload.to === 'number' ? payload.to : undefined },
         userId
@@ -865,10 +1284,9 @@ export function RoomProvider({
 
     channel.subscribe('PLAYBACK_SPEED', (payload, userId, username) => {
       if (!controlAllowed(userId)) return;
-      applyPlayback(
-        { playbackRate: typeof payload.rate === 'number' ? payload.rate : undefined },
-        userId
-      );
+      noteControl('PLAYBACK_SPEED', payload);
+      steerFollow('PLAYBACK_SPEED', payload, userId);
+      applyPlayback({ playbackRate: readRate(payload) }, userId);
       noteHostVideo(userId, payload);
       if (userId !== identity.userId) deliverRemote('PLAYBACK_SPEED', payload);
       logEvent('PLAYBACK_SPEED', userId, username, payload);
@@ -885,38 +1303,96 @@ export function RoomProvider({
       // Only the elected host's heartbeat is authoritative - a stale tab that
       // still believes it's host must not fight over our playback.
       if (hostIdRef.current !== null && userId !== hostIdRef.current) return;
-      noteHostVideo(userId, payload);
+      noteHostVideo(userId, payload, true);
       const hostTime = typeof payload.currentTime === 'number' ? payload.currentTime : null;
       const hostPlaying = Boolean(payload.playing);
       if (hostTime === null) return;
+
+      // Sent before the host had heard of a play/pause/seek we have just
+      // applied, and would undo it. The next one is two seconds away.
+      const control = lastControl.current;
+      if (control && Date.now() - control.at < CONTROL_SETTLE_MS) return;
+
+      // The heartbeat is the only thing that tells a late joiner the room's
+      // speed: PLAYBACK_SPEED is sent once, when it changes. Re-delivered as
+      // that event so each player applies it the way it already knows how.
+      const hostRate = readRate(payload);
+      if (hostRate !== undefined && hostRate !== playbackRef.current.playbackRate) {
+        applyPlayback({ playbackRate: hostRate }, userId);
+        deliverRemote('PLAYBACK_SPEED', { ...payload, rate: hostRate });
+      }
+      const hostDuration =
+        typeof payload.duration === 'number' && payload.duration > 0 ? payload.duration : 0;
+
+      // Measured against where our video is now, not the state mirror - and
+      // before the correction below moves it, or every reading would be ~0.
+      // A heartbeat naming no video says the room has none - whatever our
+      // player still holds, this render, is no longer the room's.
+      const local = typeof payload.videoId === 'string' ? sampleLocalPlayer() : null;
+      const drift = local ? parseFloat((local.currentTime - hostTime).toFixed(2)) : 0;
 
       // Let the extension's sync engine correct the real video against the host.
       deliverRemote('POSITION_UPDATE', payload);
 
       setPlaybackState((prev) => {
-        const drift = prev.currentTime - hostTime;
         // Only hard-correct when drift is meaningful; small drift is tolerated.
-        const shouldCorrect = Math.abs(drift) > DRIFT_DESYNC_THRESHOLD;
+        // With no player of our own, the host's clock is the only one there is.
+        const shouldCorrect = !local || Math.abs(drift) > DRIFT_DESYNC_THRESHOLD;
         return {
           ...prev,
           playing: hostPlaying,
           status: hostPlaying ? 'playing' : 'paused',
           currentTime: shouldCorrect ? hostTime : prev.currentTime,
+          // Our own player knows its length better; this is for when we have none.
+          duration: prev.duration > 0 ? prev.duration : hostDuration,
           lastUpdated: new Date().toISOString(),
           updatedBy: userId,
         };
       });
 
       setSyncState((prev) => {
-        const drift = parseFloat((playbackRef.current.currentTime - hostTime).toFixed(2));
-        const status =
-          Math.abs(drift) > DRIFT_DESYNC_THRESHOLD
-            ? 'desynced'
-            : Math.abs(drift) > 0.4
-              ? 'syncing'
-              : 'synced';
+        let status: SyncState['status'];
+        if (!local) {
+          // Nothing here is playing the room's video, so there is nothing to
+          // be in or out of sync - not "In Sync" at 0ms.
+          status = 'unknown';
+        } else if (Math.abs(drift) > DRIFT_DESYNC_THRESHOLD) {
+          status = 'desynced';
+        } else if (Math.abs(drift) > 0.4 || local.playing !== hostPlaying) {
+          // Right position, wrong state: a player still starting (or refused
+          // autoplay) is not in sync with a room that is playing.
+          status = 'syncing';
+        } else {
+          status = 'synced';
+        }
         return { ...prev, status, drift, lastChecked: new Date().toISOString() };
       });
+    });
+
+    // Someone (re)joining wants to know where the room is. Anyone who knows the
+    // room's video may answer - the host at once, everyone else after a short
+    // random wait, and not at all once somebody has. A host who reloaded is
+    // exactly the member who knows least, so the answer cannot be left to them.
+    channel.subscribe('STATE_REQUEST', (payload, userId) => {
+      if (userId === identity.userId) return;
+      const reqId = typeof payload.reqId === 'string' ? payload.reqId : '';
+      if (!reqId) return;
+      const answer = () => {
+        if (answeredRequests.has(reqId) || !hostVideoRef.current.videoId) return;
+        answeredRequests.add(reqId);
+        channelRef.current?.broadcast('ROOM_STATE', { ...snapshotRoom(), reqId, to: userId });
+      };
+      if (amHostRef.current) answer();
+      else window.setTimeout(answer, Math.random() * STATE_REPLY_JITTER_MS);
+    });
+
+    channel.subscribe('ROOM_STATE', (payload) => {
+      const reqId = typeof payload.reqId === 'string' ? payload.reqId : '';
+      if (reqId) answeredRequests.add(reqId);
+      if (payload.to !== identity.userId || reqId !== stateRequestId) return;
+      // The first answer wins; they all describe the same room.
+      const snapshot = readSnapshot(payload);
+      if (snapshot?.videoId) adoptRoomState(snapshot);
     });
 
     // The host handing the role to someone else. Only the recipient acts on it:
@@ -928,6 +1404,7 @@ export function RoomProvider({
       const to = typeof payload.to === 'string' ? payload.to : null;
       const seq = typeof payload.seq === 'number' ? payload.seq : 0;
       if (!to || seq <= 0) return;
+      if (seq > maxSeenHostSeq.current) maxSeenHostSeq.current = seq;
 
       const lock = payload.hostOnly === true;
       // Applied by everyone the moment it lands, so the role visibly moves on
@@ -1032,6 +1509,7 @@ export function RoomProvider({
     channel.connect();
 
     return () => {
+      if (adoptTimer !== null) clearTimeout(adoptTimer);
       unsubLocalCallState();
       unsubRemoteStream();
       unsubPeerStatus();
@@ -1170,14 +1648,45 @@ export function RoomProvider({
           if (typeof t === 'number') {
             lastPlayerReport.current = { currentTime: t, playing, at: Date.now() };
           }
-          setPlaybackState((prev) => ({
-            ...prev,
-            currentTime: typeof t === 'number' ? t : prev.currentTime,
-            playing,
-            status: playing ? 'playing' : 'paused',
-            lastUpdated: new Date().toISOString(),
-            updatedBy: identity.userId,
-          }));
+          // Newer extensions report the element's length; older ones never did,
+          // which is what left the panel reading "--:--" for every video.
+          const reportedDuration =
+            typeof payload.duration === 'number' && payload.duration > 0 ? payload.duration : 0;
+          // A host still catching its tab up to the room shows the room's
+          // clock, not the tab's - see followRef.
+          if (followRef.current && amHostRef.current) {
+            if (reportedDuration) {
+              setPlaybackState((prev) =>
+                prev.duration === reportedDuration ? prev : { ...prev, duration: reportedDuration }
+              );
+            }
+            return;
+          }
+          setPlaybackState((prev) => {
+            const currentTime = typeof t === 'number' ? t : prev.currentTime;
+            const status = playing ? 'playing' : 'paused';
+            const duration = reportedDuration || prev.duration;
+            // Paused, this report repeats itself every second - see
+            // reportInPagePosition for why the same object goes back.
+            if (
+              prev.currentTime === currentTime &&
+              prev.playing === playing &&
+              prev.status === status &&
+              prev.duration === duration &&
+              prev.updatedBy === identity.userId
+            ) {
+              return prev;
+            }
+            return {
+              ...prev,
+              currentTime,
+              playing,
+              status,
+              duration,
+              lastUpdated: new Date().toISOString(),
+              updatedBy: identity.userId,
+            };
+          });
           return;
         }
         // Local user action on the video (PLAY/PAUSE/SEEK/PLAYBACK_SPEED):
@@ -1193,21 +1702,55 @@ export function RoomProvider({
   }, []);
 
   // ─── Host video bookkeeping ─────────────────────────────────────────────────
-  // When we are the host, our own player tab defines the room's video.
+  // When we are the host, our own player defines the room's video - while it is
+  // holding one. A host whose player holds nothing (closed, switched source, or
+  // not yet rebuilt after a reload) leaves the room on the video it is on and
+  // follows the room's clock until a player is back on it: see followRef. Only
+  // clearRoomVideo takes the room off its video. Treating "no player" as "no
+  // video" is what made a host's F5 wipe the video off every screen.
   // (Viewers learn it from the stamped heartbeat instead.)
   useEffect(() => {
-    if (!amHost) return;
-    // Same precedence as the heartbeat: the in-page player, when active, is the
-    // authority on what the host is watching.
-    const source = inPagePlayer.active ? inPagePlayer : extensionState;
-    setHostVideo((prev) =>
-      prev.videoId === source.videoId && prev.videoUrl === source.videoUrl
-        ? prev
-        : { videoId: source.videoId, videoUrl: source.videoUrl }
-    );
-    // Re-running on the whole objects is fine: setHostVideo returns `prev`
-    // unchanged when the identity hasn't actually moved, so no extra render.
-  }, [amHost, extensionState, inPagePlayer]);
+    if (!amHost) {
+      // Adopted on arrival in case we were the host. We are not.
+      if (hostId !== null) followRef.current = null;
+      return;
+    }
+    // The in-page player, when active, is the authority on what the host is
+    // watching; an extension tab only once it has identified its video.
+    const source = inPagePlayer.active
+      ? inPagePlayer
+      : extensionState.status === 'connected' && extensionState.videoId
+        ? extensionState
+        : null;
+    if (!source?.videoId) {
+      if (hostVideo.videoId && !followRef.current) {
+        followRef.current = clockFromPlayback(playbackRef.current);
+      }
+      return;
+    }
+    if (source.videoId === hostVideo.videoId) {
+      // Same video, perhaps a different link to it (a timestamp, a playlist).
+      if (source.videoUrl && source.videoUrl !== hostVideo.videoUrl) {
+        setHostVideo({ videoId: source.videoId, videoUrl: source.videoUrl });
+      }
+      return;
+    }
+    // Our player moved to another video: it is the authority on that one from
+    // its first frame, with no room clock to catch up to.
+    followRef.current = null;
+    setHostVideo({ videoId: source.videoId, videoUrl: source.videoUrl });
+  }, [amHost, hostId, extensionState, inPagePlayer, hostVideo]);
+
+  // A new video starts with an unknown length. Every duration source keeps the
+  // last one it had when it hears none, so without this the previous video's
+  // length stayed on the panel until the new one reported its own.
+  const lastRoomVideo = useRef<string | null>(null);
+  useEffect(() => {
+    const previous = lastRoomVideo.current;
+    lastRoomVideo.current = hostVideo.videoId;
+    if (previous === null || previous === hostVideo.videoId) return;
+    setPlaybackState((prev) => (prev.duration ? { ...prev, duration: 0 } : prev));
+  }, [hostVideo.videoId]);
 
   // Report the host's video URL down to the extension so its popup can offer
   // an "Open video" link. Re-sent on every extension state message - the MV3
@@ -1233,13 +1776,14 @@ export function RoomProvider({
 
   // ─── Host position heartbeat ────────────────────────────────────────────────
   // Runs on the *elected* host (derived from presence), not the URL role. The
-  // heartbeat is stamped with the host's video identity so viewers on another
+  // heartbeat is stamped with the room's video identity so viewers on another
   // video can refuse it and show a "watch the same video" link instead.
   useEffect(() => {
     // hostId === null means presence hasn't synced yet - during that window
     // amHost falls back to the URL role hint, which must never be enough to
-    // start heartbeating (anyone can paste a &role=host URL).
-    if (hostId === null || !amHost || connectionStatus !== 'connected') return;
+    // start heartbeating (anyone can paste a &role=host URL). Nor does anything
+    // go out before we know where the room is: see STATE_ADOPT_TIMEOUT_MS.
+    if (hostId === null || !amHost || connectionStatus !== 'connected' || !roomStateKnown) return;
     // Deliberately not setInterval: the host is watching in another tab, which
     // leaves this one hidden, and a hidden page's timers are cut to roughly one
     // wake-up a minute. The room's position updates - what every viewer's drift
@@ -1248,24 +1792,106 @@ export function RoomProvider({
     // at it. See backgroundTicker.
     const ticker = createBackgroundTicker(HEARTBEAT_INTERVAL_MS, () => {
       const pb = playbackRef.current;
-      // Whichever player owns playback here stamps its video identity onto the
-      // heartbeat. The in-page player wins when active: on a phone the extension
-      // can never attach, so reading extensionRef alone would broadcast a null
-      // videoId and viewers would never learn what the host is watching.
-      const inPage = inPageRef.current;
-      const source = inPage.active ? inPage : extensionRef.current;
-      // Prefer a position sampled right now over the throttled state mirror.
-      const live = positionSampler.current?.() ?? null;
-      const now = live ?? agedPlayerReport(lastPlayerReport.current, pb.playbackRate);
+      const video = hostVideoRef.current;
+      // The player on the room's video, if there is one.
+      const local = sampleLocalPlayer();
+      const now = new Date().toISOString();
+
+      const follow = followRef.current;
+      if (follow) {
+        const roomTime = clockTime(follow);
+        const caughtUp =
+          local !== null &&
+          local.playing === follow.playing &&
+          Math.abs(local.currentTime - roomTime) < FOLLOW_CONVERGED_S;
+        if (caughtUp) {
+          // From here on our player drives the room, starting with this beat.
+          followRef.current = null;
+        } else {
+          const payload = {
+            currentTime: roomTime,
+            playing: follow.playing,
+            rate: follow.rate,
+            duration: pb.duration > 0 ? pb.duration : undefined,
+            videoId: video.videoId,
+            videoUrl: video.videoUrl,
+          };
+          channelRef.current?.broadcast('POSITION_UPDATE', payload);
+          // Steer our own player onto the room exactly as a viewer's is
+          // steered - which also brings up "Tap to join playback" if the
+          // browser will not start it without a gesture.
+          if (local) deliverRemote('POSITION_UPDATE', payload);
+          setPlaybackState((prev) => ({
+            ...prev,
+            currentTime: roomTime,
+            playing: follow.playing,
+            status: follow.playing ? 'playing' : 'paused',
+            playbackRate: follow.rate,
+            lastUpdated: now,
+            updatedBy: identity.userId,
+          }));
+          setSyncState({
+            status: local ? 'syncing' : 'unknown',
+            latencyMs: 0,
+            drift: local ? parseFloat((local.currentTime - roomTime).toFixed(2)) : 0,
+            lastChecked: now,
+          });
+          savePlaybackSnapshot(code, snapshotRoom());
+          return;
+        }
+      }
+
+      const { currentTime, playing } = sampleRoomPosition();
       channelRef.current?.broadcast('POSITION_UPDATE', {
-        currentTime: now ? now.currentTime : pb.currentTime,
-        playing: now ? now.playing : pb.playing,
-        videoId: source.videoId,
-        videoUrl: source.videoUrl,
+        currentTime,
+        playing,
+        // Both for late joiners: speed changes and the file's length are only
+        // announced when they happen, and a heartbeat is all a newcomer hears.
+        rate: pb.playbackRate,
+        duration: pb.duration > 0 ? pb.duration : undefined,
+        // The room's video, not the player's: they differ only while no
+        // player holds anything, and then the room is still on its video.
+        videoId: video.videoId,
+        videoUrl: video.videoUrl,
       });
+      // The host is the reference everyone else is measured against, so it is
+      // in sync by definition - as long as it has a player on the room's video.
+      setSyncState({
+        status: local && video.videoId ? 'synced' : 'unknown',
+        latencyMs: 0,
+        drift: 0,
+        lastChecked: now,
+      });
+      savePlaybackSnapshot(code, snapshotRoom());
     });
     return () => ticker.stop();
-  }, [hostId, amHost, connectionStatus]);
+  }, [
+    hostId,
+    amHost,
+    connectionStatus,
+    roomStateKnown,
+    code,
+    identity.userId,
+    sampleLocalPlayer,
+    sampleRoomPosition,
+    snapshotRoom,
+    deliverRemote,
+  ]);
+
+  // The last word on where the room was, for a host reloading on their own: a
+  // heartbeat is up to two seconds old by the time the page goes.
+  const roomStateKnownRef = useRef(false);
+  roomStateKnownRef.current = roomStateKnown;
+  useEffect(() => {
+    const onPageHide = () => {
+      // Before adoption there is nothing of ours worth keeping - and writing
+      // the empty page over the snapshot is exactly what must not happen.
+      if (!amHostRef.current || !roomStateKnownRef.current) return;
+      savePlaybackSnapshot(code, snapshotRoom());
+    };
+    window.addEventListener('pagehide', onPageHide);
+    return () => window.removeEventListener('pagehide', onPageHide);
+  }, [code, snapshotRoom]);
 
   // ─── Local playback ticker ──────────────────────────────────────────────────
   // Advances the local clock while playing so the position display moves between
@@ -1301,10 +1927,16 @@ export function RoomProvider({
   // The single exit onto the wire for player events, from both the in-page
   // player and the extension bridge - so the host-only lock is enforced in one
   // place rather than once per playback path.
-  const broadcastEvent = useCallback((type: SyncEventType, payload: Record<string, unknown>) => {
-    if (CONTROL_EVENTS.has(type) && hostOnlyRef.current && !amHostRef.current) return;
-    channelRef.current?.broadcast(type, payload);
-  }, []);
+  const broadcastEvent = useCallback(
+    (type: SyncEventType, payload: Record<string, unknown>) => {
+      if (CONTROL_EVENTS.has(type) && hostOnlyRef.current && !amHostRef.current) return;
+      // Marked on the way out as well as on the echo: a host heartbeat already
+      // in flight can reach us before our own event comes back around.
+      if (CONTROL_EVENTS.has(type)) noteControl(type, payload);
+      channelRef.current?.broadcast(type, payload);
+    },
+    [noteControl]
+  );
 
   // ─── Host controls ──────────────────────────────────────────────────────────
 
@@ -1315,7 +1947,12 @@ export function RoomProvider({
       if (!target) return;
       // One past the highest grant in the room, so the new host outranks every
       // previous holder no matter whose clock is off by how much.
-      const seq = presenceRef.current.reduce((max, u) => Math.max(max, u.hostSeq ?? 0), 0) + 1;
+      const seq =
+        presenceRef.current.reduce(
+          (max, u) => Math.max(max, u.hostSeq ?? 0),
+          maxSeenHostSeq.current
+        ) + 1;
+      maxSeenHostSeq.current = seq;
       channelRef.current?.broadcast('HOST_TRANSFER', {
         to: userId,
         toUsername: target.username,
@@ -1397,25 +2034,65 @@ export function RoomProvider({
 
   // ─── In-page player plumbing ────────────────────────────────────────────────
 
-  const setInPageVideo = useCallback((videoId: string | null) => {
+  /**
+   * Take the room off its video. See RoomContextValue.clearRoomVideo.
+   *
+   * Tearing a player down no longer stands the clock down by itself: a host
+   * without a player is still in a room that is playing, and the ticker
+   * advancing the position is exactly right then - it is what the heartbeat
+   * runs on until a player is back. Only this, the deliberate "Change video",
+   * stops it.
+   */
+  const clearRoomVideo = useCallback(() => {
+    if (!amHostRef.current) return;
+    followRef.current = null;
+    setHostVideo((prev) => (prev.videoId || prev.videoUrl ? INITIAL_HOST_VIDEO : prev));
+    savePlaybackSnapshot(code, null);
+    setPlaybackState((prev) => ({
+      ...prev,
+      playing: false,
+      status: 'idle',
+      currentTime: 0,
+      duration: 0,
+      lastUpdated: new Date().toISOString(),
+    }));
+  }, [code]);
+
+  const setInPageLocal = useCallback((videoId: string | null, title: string | null) => {
     setInPagePlayer((prev) => {
-      if (prev.videoId === videoId) return prev;
+      if (prev.videoId === videoId && prev.source === 'local') return prev;
       return videoId
-        ? { active: true, videoId, videoUrl: youTubeWatchUrl(videoId) }
+        ? {
+            active: true,
+            videoId,
+            // A local file has no shareable URL by design - the bytes never
+            // leave this machine. Viewers are told what to look for by title
+            // instead, which is what the platform label carries.
+            videoUrl: null,
+            source: 'local' as const,
+          }
         : INITIAL_IN_PAGE;
     });
-    if (!videoId) {
-      // Tearing the player down hands the clock back to the dead-reckoning
-      // ticker, which only stops while `playing` is false. Without this reset it
-      // would keep advancing a position for a host that no longer has a player,
-      // and heartbeat that invented time out to every viewer.
-      setPlaybackState((prev) =>
-        prev.playing || prev.status !== 'idle'
-          ? { ...prev, playing: false, status: 'idle', lastUpdated: new Date().toISOString() }
-          : prev
-      );
-      return;
-    }
+    if (!videoId) return;
+    setPlaybackState((prev) => {
+      const platform = title ? `Local file - ${title}` : 'Local file';
+      return prev.platform === platform ? prev : { ...prev, platform };
+    });
+  }, []);
+
+  const setInPageVideo = useCallback((videoId: string | null) => {
+    setInPagePlayer((prev) => {
+      if (prev.videoId === videoId && prev.source === 'youtube') return prev;
+      return videoId
+        ? {
+            active: true,
+            videoId,
+            videoUrl: youTubeWatchUrl(videoId),
+            source: 'youtube' as const,
+          }
+        : INITIAL_IN_PAGE;
+    });
+    if (!videoId) return;
     setPlaybackState((prev) =>
       prev.platform === 'YouTube' ? prev : { ...prev, platform: 'YouTube' }
     );
@@ -1426,17 +2103,40 @@ export function RoomProvider({
   // the host's position is authoritative.
   const reportInPagePosition = useCallback(
     (currentTime: number, playing: boolean, duration?: number) => {
-      setPlaybackState((prev) => ({
-        ...prev,
-        currentTime,
-        playing,
-        // The extension never reports a duration, so keep whatever we had
-        // rather than clobbering it with 0.
-        duration: duration && duration > 0 ? duration : prev.duration,
-        status: playing ? 'playing' : 'paused',
-        lastUpdated: new Date().toISOString(),
-        updatedBy: identity.userId,
-      }));
+      // A host still steering this player onto the room shows the room's
+      // clock, not the player's 0:00 - see followRef. Its length still counts.
+      if (followRef.current && amHostRef.current) {
+        if (duration && duration > 0) {
+          setPlaybackState((prev) => (prev.duration === duration ? prev : { ...prev, duration }));
+        }
+        return;
+      }
+      setPlaybackState((prev) => {
+        // Keep whatever length we had rather than clobbering it with 0 while
+        // the player has yet to learn its own.
+        const nextDuration = duration && duration > 0 ? duration : prev.duration;
+        const status = playing ? 'playing' : 'paused';
+        // A paused player reports the same thing every second. Handing back
+        // the same object is what lets React skip re-rendering every consumer.
+        if (
+          prev.currentTime === currentTime &&
+          prev.playing === playing &&
+          prev.status === status &&
+          prev.duration === nextDuration &&
+          prev.updatedBy === identity.userId
+        ) {
+          return prev;
+        }
+        return {
+          ...prev,
+          currentTime,
+          playing,
+          duration: nextDuration,
+          status,
+          lastUpdated: new Date().toISOString(),
+          updatedBy: identity.userId,
+        };
+      });
     },
     [identity.userId]
   );
@@ -1512,6 +2212,17 @@ export function RoomProvider({
   }, [room.code]);
 
   const leaveRoom = useCallback(() => {
+    // A host walking out on purpose hands the role on rather than leaving the
+    // room leaderless for HOST_REJOIN_GRACE_MS - a grace that exists for a
+    // reload, which this is not. The heir is whoever election would pick next
+    // (the roster is joinedAt-sorted), and the lock travels with the role.
+    if (amHostRef.current) {
+      const heir = presenceRef.current.find((u) => u.userId !== identity.userId);
+      if (heir) transferHost(heir.userId);
+    }
+    // Stop the extension offering to dock a room we have deliberately left.
+    // Only here: a reload or a closed tab is not a goodbye.
+    forgetRoomInExtension();
     // Before the channel goes: the goodbye that tells everyone to drop our
     // tile travels on it, and a disconnected channel has nothing to send it
     // with. Without this, leaving mid-call left a frozen tile on every other
@@ -1522,56 +2233,112 @@ export function RoomProvider({
     // Deliberate exit, not a reload - drop everything pinned to this room so
     // walking back in later doesn't reclaim host from whoever inherited it.
     clearRoomSession(code);
+    savePlaybackSnapshot(code, null);
     if (typeof window !== 'undefined') {
-      window.location.href = '/';
+      // replace, not assign: the room just left stays out of history.
+      window.location.replace('/');
     }
-  }, [code]);
+  }, [code, identity.userId, transferHost]);
 
-  const value: RoomContextValue = {
-    room,
-    currentUser,
-    users: roster,
-    playbackState,
-    syncState,
-    extensionState,
-    connectionStatus,
-    events,
-    chatMessages,
-    hostVideo,
-    videoMismatch,
-    inPagePlayer,
-    amHost,
-    hostId,
-    hostOnlyControl,
-    sendChatMessage,
-    toggleReaction,
-    deleteMessageForMe,
-    deleteMessageForEveryone,
-    copyRoomCode,
-    leaveRoom,
-    broadcastEvent,
-    transferHost,
-    setHostOnlyControl,
-    videoCallState,
-    remoteStreams,
-    joinCall,
-    leaveCall,
-    toggleCamera,
-    toggleMic,
-    switchCamera,
-    toggleScreenShare,
-    pinnedUserId,
-    togglePinnedUser,
-    mutedUserIds,
-    toggleUserMuted,
-    callReactions,
-    sendCallReaction,
-    getLocalCallStream,
-    setInPageVideo,
-    reportInPagePosition,
-    subscribeRemoteSync,
-    registerPositionSampler,
-  };
+  // Memoised so a render of this provider that changed nothing a consumer can
+  // see doesn't re-render every one of them. Playback state still moves once a
+  // second while a video plays, and everything reading the room moves with it.
+  const value = useMemo<RoomContextValue>(
+    () => ({
+      room,
+      currentUser,
+      users: roster,
+      playbackState,
+      syncState,
+      extensionState,
+      connectionStatus,
+      events,
+      chatMessages,
+      hostVideo,
+      videoMismatch,
+      inPagePlayer,
+      amHost,
+      hostId,
+      hostOnlyControl,
+      sendChatMessage,
+      toggleReaction,
+      deleteMessageForMe,
+      deleteMessageForEveryone,
+      copyRoomCode,
+      leaveRoom,
+      broadcastEvent,
+      transferHost,
+      setHostOnlyControl,
+      videoCallState,
+      remoteStreams,
+      joinCall,
+      leaveCall,
+      toggleCamera,
+      toggleMic,
+      switchCamera,
+      toggleScreenShare,
+      pinnedUserId,
+      togglePinnedUser,
+      mutedUserIds,
+      toggleUserMuted,
+      callReactions,
+      sendCallReaction,
+      getLocalCallStream,
+      setInPageVideo,
+      setInPageLocal,
+      clearRoomVideo,
+      reportInPagePosition,
+      subscribeRemoteSync,
+      registerPositionSampler,
+    }),
+    [
+      room,
+      currentUser,
+      roster,
+      playbackState,
+      syncState,
+      extensionState,
+      connectionStatus,
+      events,
+      chatMessages,
+      hostVideo,
+      videoMismatch,
+      inPagePlayer,
+      amHost,
+      hostId,
+      hostOnlyControl,
+      sendChatMessage,
+      toggleReaction,
+      deleteMessageForMe,
+      deleteMessageForEveryone,
+      copyRoomCode,
+      leaveRoom,
+      broadcastEvent,
+      transferHost,
+      setHostOnlyControl,
+      videoCallState,
+      remoteStreams,
+      joinCall,
+      leaveCall,
+      toggleCamera,
+      toggleMic,
+      switchCamera,
+      toggleScreenShare,
+      pinnedUserId,
+      togglePinnedUser,
+      mutedUserIds,
+      toggleUserMuted,
+      callReactions,
+      sendCallReaction,
+      getLocalCallStream,
+      setInPageVideo,
+      setInPageLocal,
+      clearRoomVideo,
+      reportInPagePosition,
+      subscribeRemoteSync,
+      registerPositionSampler,
+    ]
+  );
 
   return <RoomContext.Provider value={value}>{children}</RoomContext.Provider>;
 }

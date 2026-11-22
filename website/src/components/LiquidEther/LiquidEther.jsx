@@ -89,7 +89,7 @@ export default function LiquidEther({
         this.delta = 0;
         this.container = null;
         this.renderer = null;
-        this.clock = null;
+        this.lastFrameAt = 0;
       }
       init(container) {
         this.container = container;
@@ -112,8 +112,10 @@ export default function LiquidEther({
         this.renderer.domElement.style.width = '100%';
         this.renderer.domElement.style.height = '100%';
         this.renderer.domElement.style.display = 'block';
-        this.clock = new THREE.Clock();
-        this.clock.start();
+        // performance.now() rather than THREE.Clock, which three.js has
+        // deprecated (and says so in the console on every construction).
+        // getDelta() was the only part of it in use.
+        this.lastFrameAt = performance.now();
       }
       resize() {
         if (!this.container) return;
@@ -124,7 +126,9 @@ export default function LiquidEther({
         if (this.renderer) this.renderer.setSize(this.width, this.height, false);
       }
       update() {
-        this.delta = this.clock.getDelta();
+        const now = performance.now();
+        this.delta = (now - this.lastFrameAt) / 1000;
+        this.lastFrameAt = now;
         this.time += this.delta;
       }
     }

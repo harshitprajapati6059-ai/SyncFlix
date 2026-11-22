@@ -22,29 +22,75 @@ const asId = (candidate: string | null | undefined): string | null =>
  * Returns null for input that isn't a YouTube video.
  */
 export function parseYouTubeId(input: string): string | null {
+  const url = toYouTubeUrl(input);
+  if (!url) return asId(input.trim());
+
+  const host = normalHost(url);
+  if (host === 'youtu.be') return asId(url.pathname.slice(1).split('/')[0]);
+
+  const v = asId(url.searchParams.get('v'));
+  if (v) return v;
+
+  const path = url.pathname.match(/^\/(?:shorts|embed|live|v|e)\/([^/?#]+)/);
+  return path ? asId(path[1]) : null;
+}
+
+function normalHost(url: URL): string {
+  return url.hostname.replace(/^www\./, '').replace(/^m\./, '');
+}
+
+/** The input as a URL on a YouTube host, or null when it is not one. */
+function toYouTubeUrl(input: string): URL | null {
   const raw = input.trim();
-  if (!raw) return null;
-
-  const bare = asId(raw);
-  if (bare) return bare;
-
+  if (!raw || asId(raw)) return null;
   let url: URL;
   try {
     url = new URL(/^https?:\/\//i.test(raw) ? raw : `https://${raw}`);
   } catch {
     return null;
   }
+  const host = normalHost(url);
+  const isYouTube =
+    host === 'youtu.be' ||
+    host === 'youtube.com' ||
+    host.endsWith('.youtube.com') ||
+    // Privacy-enhanced embeds, which is what most "embed code" copies hand out.
+    host === 'youtube-nocookie.com';
+  return isYouTube ? url : null;
+}
 
-  const host = url.hostname.replace(/^www\./, '').replace(/^m\./, '');
+/**
+ * True for a playlist link that names no single video - `/playlist?list=…`.
+ *
+ * Worth telling apart from garbage: the person pasted a perfectly good YouTube
+ * link, and "that isn't a YouTube link" would be both wrong and unhelpful.
+ */
+export function isYouTubePlaylistOnly(input: string): boolean {
+  const url = toYouTubeUrl(input);
+  return Boolean(url && url.searchParams.get('list') && !parseYouTubeId(input));
+}
 
-  if (host === 'youtu.be') return asId(url.pathname.slice(1).split('/')[0]);
-  if (host !== 'youtube.com' && !host.endsWith('.youtube.com')) return null;
-
-  const v = asId(url.searchParams.get('v'));
-  if (v) return v;
-
-  const path = url.pathname.match(/^\/(?:shorts|embed|live|v)\/([^/?#]+)/);
-  return path ? asId(path[1]) : null;
+/**
+ * Start offset in whole seconds from a `t=` / `start=` parameter, or 0.
+ *
+ * Accepts every shape YouTube itself emits or honours: `t=90`, `t=90s`,
+ * `t=1m30s`, `t=1h2m3s`, and the same in the fragment (`#t=1m30s`), which is
+ * what "copy video URL at current time" produced for years.
+ */
+export function parseYouTubeStart(input: string): number {
+  const url = toYouTubeUrl(input);
+  if (!url) return 0;
+  const fromHash = new URLSearchParams(url.hash.replace(/^#/, ''));
+  const raw =
+    url.searchParams.get('t') ??
+    url.searchParams.get('start') ??
+    fromHash.get('t') ??
+    fromHash.get('start');
+  if (!raw) return 0;
+  if (/^\d+s?$/.test(raw)) return parseInt(raw, 10);
+  const m = raw.match(/^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$/);
+  if (!m) return 0;
+  return Number(m[1] ?? 0) * 3600 + Number(m[2] ?? 0) * 60 + Number(m[3] ?? 0);
 }
 
 /** Canonical watch URL, for the "open the host's video" link and event stamps. */
@@ -82,6 +128,8 @@ export interface YTNamespace {
       events?: {
         onReady?: (e: { target: YTPlayer }) => void;
         onStateChange?: (e: { target: YTPlayer; data: number }) => void;
+        /** `data` is the new rate. Fires for the player's own menu and setPlaybackRate. */
+        onPlaybackRateChange?: (e: { target: YTPlayer; data: number }) => void;
         onError?: (e: { data: number }) => void;
       };
     }

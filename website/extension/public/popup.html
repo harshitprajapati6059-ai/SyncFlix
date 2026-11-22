@@ -202,6 +202,42 @@
         border-color: var(--primary);
       }
 
+      /* ── Site approval ───────────────────────────────── */
+      #approveRow {
+        background: var(--surface);
+        border: 1px solid rgba(250, 204, 21, 0.35);
+        border-radius: 10px;
+        padding: 9px 11px;
+        margin-block-end: 8px;
+      }
+      .approve-note {
+        font-size: 10.5px;
+        line-height: 1.4;
+        color: var(--dim);
+        margin: 0 0 7px;
+      }
+      .approve-item {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      .approve-item + .approve-item {
+        margin-block-start: 6px;
+      }
+      .approve-item code {
+        flex: 1;
+        min-inline-size: 0;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 10px;
+        color: var(--text);
+        word-break: break-all;
+      }
+      .approve-item .open-btn {
+        inline-size: auto;
+        flex: none;
+        padding: 5px 10px;
+      }
+
       .foot {
         font-size: 9.5px;
         color: var(--dim);
@@ -251,6 +287,14 @@
         <span class="node-value" id="playerTabs">-</span>
       </div>
     </section>
+
+    <div class="anim" id="approveRow" style="display: none">
+      <p class="approve-note">
+        Not a known SyncFlix site. Allow it only if it is your own deployment or dev tunnel - an
+        allowed site can control your video and see what you watch.
+      </p>
+      <div id="approveList"></div>
+    </div>
 
     <div class="anim" id="sidebarRow" style="display: none">
       <button class="open-btn" id="openSidebar" type="button">Open sidebar on this video</button>

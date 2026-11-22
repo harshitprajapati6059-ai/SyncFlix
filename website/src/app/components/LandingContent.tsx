@@ -706,9 +706,8 @@ export default function LandingContent() {
                 <span className="text-primary">anywhere in the world.</span>
               </h2>
               <p className="text-sm sm:text-base text-muted-foreground leading-relaxed max-w-md">
-                Different cities, different time zones, same frame. Rooms run on realtime
-                channels, so a pause in Mumbai lands in New York at the same moment. Go on, give
-                it a spin.
+                Different cities, different time zones, same frame. Rooms run on realtime channels,
+                so a pause in Mumbai lands in New York at the same moment. Go on, give it a spin.
               </p>
             </div>
             <div
@@ -790,8 +789,8 @@ export default function LandingContent() {
                 which no mobile browser can reach. */}
             {isTouchDevice ? (
               <p className="text-sm text-muted-foreground">
-                Open this page on a computer to download the extension. Rooms still work here -
-                you can join, chat and follow along on your phone or tablet.
+                Open this page on a computer to download the extension. Rooms still work here - you
+                can join, chat and follow along on your phone or tablet.
               </p>
             ) : (
               <>
@@ -805,8 +804,8 @@ export default function LandingContent() {
                   Download extension
                 </SpecularButton>
                 <p className="mt-4 text-xs text-muted-foreground">
-                  Load it unpacked via <code className="font-mono-data">chrome://extensions</code>
-                  . Instructions are included in the room page.
+                  Load it unpacked via <code className="font-mono-data">chrome://extensions</code>.
+                  Instructions are included in the room page.
                 </p>
               </>
             )}
