@@ -205,8 +205,14 @@
      other than none makes the element a containing block for fixed-position
      descendants, and the panels host popovers and the call surface. The
      identity values would look identical and quietly re-anchor all of them. */
+  /* clip, not just hidden: an overflow:hidden box can still be scrolled by the
+     browser itself, and focusing the chat input while its pane was still
+     sliding in scrolled the whole track sideways, leaving every pane 25px off
+     with no way to scroll it back. clip can't be scrolled at all. */
   .pane-track {
     position: relative;
+    overflow: hidden;
+    overflow: clip;
   }
 
   .pane,
@@ -388,6 +394,22 @@
     }
     70% {
       transform: scale(1);
+    }
+  }
+
+  /* The BRB resume countdown: each number lands with a small pop. */
+  .hold-pop {
+    animation: hold-pop 0.35s cubic-bezier(0.34, 1.56, 0.64, 1);
+  }
+  @keyframes hold-pop {
+    from {
+      transform: scale(0.6);
+      opacity: 0.4;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .hold-pop {
+      animation: none;
     }
   }
 

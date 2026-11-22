@@ -203,7 +203,16 @@ export type PortMessage =
   /** Page → worker: the room host's current video URL (for the popup link). */
   | { type: 'HOST_VIDEO'; payload: { url: string | null } }
   /** Page → worker: who we are and which room, so the sidebar can be opened. */
-  | { type: 'ROOM_INFO'; payload: RoomInfo }
+  | {
+      type: 'ROOM_INFO';
+      payload: RoomInfo;
+      /**
+       * Worker → sidebar only: when the launcher pill should take itself down.
+       * Null (or absent) while a room tab or docked panel is open; otherwise
+       * the end of the grace period after the last one closed.
+       */
+      offerUntil?: number | null;
+    }
   /**
    * A request to dock the sidebar, and the worker's relay of it to the tab that
    * will host it. The payload is attached on the way down: the sidebar script

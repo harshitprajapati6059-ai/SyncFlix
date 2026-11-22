@@ -66,6 +66,7 @@ import {
 } from '@/utils/session';
 import { youTubeWatchUrl } from '@/services/youtube';
 import { warmEmojiAssets } from '@/services/emojiAssets';
+import { addressesAi, useRoomFeatures, type RoomFeatures } from './roomFeatures';
 import { toast } from 'sonner';
 import { Crown } from 'lucide-react';
 
@@ -100,6 +101,8 @@ function crownIcon() {
 export type RemoteSyncHandler = (event: SyncEventType, payload: Record<string, unknown>) => void;
 
 interface RoomContextValue extends RoomContextState {
+  /** "BRB" holds and SyncFlix AI. See context/roomFeatures. */
+  features: RoomFeatures;
   /** Send a chat message, optionally as a reply to another one. */
   sendChatMessage: (message: string, replyTo?: ChatReplyRef | null) => void;
   /** Add our reaction to a message, or take it back if it's already there. */
@@ -2141,6 +2144,34 @@ export function RoomProvider({
     [identity.userId]
   );
 
+  // ─── BRB holds and SyncFlix AI (see roomFeatures) ─────────────────────────
+  const appendChat = useCallback((msg: ChatMessage) => {
+    setChatMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]));
+  }, []);
+  const getVideo = useCallback(() => {
+    const v = hostVideoRef.current;
+    const platform = playbackRef.current.platform ?? null;
+    const local = platform?.startsWith('Local file - ') ? platform.slice(13) : null;
+    return { videoId: v.videoId, videoUrl: v.videoUrl, platform, title: local };
+  }, []);
+  const features = useRoomFeatures({
+    channelRef,
+    channelEpoch: channelRef.current,
+    selfId: identity.userId,
+    selfName: identity.username,
+    amHostRef,
+    roster,
+    sampleRoomPosition,
+    broadcastEvent,
+    deliverRemote,
+    getVideo,
+    chatMessagesRef,
+    appendChat,
+  });
+  const askAiRef = useRef(features.askAi);
+  askAiRef.current = features.askAi;
+  const isAiBusy = features.isAiBusy;
+
   const sendChatMessage = useCallback(
     (message: string, replyTo: ChatReplyRef | null = null) => {
       const trimmed = message.trim();
@@ -2150,6 +2181,11 @@ export function RoomProvider({
       // and travel with the message. Re-deriving them on each client would let
       // two people disagree about who was pinged whenever presence lags.
       const mentions = extractMentionIds(trimmed, presenceRef.current);
+      // Decided against the history before this message joins it.
+      const forAi =
+        addressesAi(trimmed, chatMessagesRef.current, identity.userId, replyTo) ||
+        // Typed while the AI is still answering us: part of the same exchange.
+        (!replyTo && isAiBusy());
       const quote: ChatReplyRef | null = replyTo
         ? { ...replyTo, message: replyTo.message.slice(0, REPLY_PREVIEW_LENGTH) }
         : null;
@@ -2174,8 +2210,9 @@ export function RoomProvider({
         replyTo: quote,
         mentions,
       });
+      if (forAi) askAiRef.current(trimmed, id);
     },
-    [identity.userId, identity.username]
+    [identity.userId, identity.username, isAiBusy]
   );
 
   const toggleReaction = useCallback(
@@ -2245,6 +2282,7 @@ export function RoomProvider({
   // second while a video plays, and everything reading the room moves with it.
   const value = useMemo<RoomContextValue>(
     () => ({
+      features,
       room,
       currentUser,
       users: roster,
@@ -2337,6 +2375,7 @@ export function RoomProvider({
       reportInPagePosition,
       subscribeRemoteSync,
       registerPositionSampler,
+      features,
     ]
   );
 

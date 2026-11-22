@@ -83,6 +83,45 @@ explicitly if a connection has been stuck without a relay candidate.
 read, for deployments that already set them. Prefer the unprefixed names: the
 `NEXT_PUBLIC_` ones are compiled into the JavaScript every visitor downloads.
 
+### SyncFlix AI (optional, free)
+
+`@ai <question>` in chat and the "Catch me up" summary use Google's Gemini API
+on its free tier. Get a key at https://aistudio.google.com/apikey and add it to
+`website/.env.local` (and to Netlify's environment variables for production):
+
+```
+GEMINI_API_KEY=your-key-here
+# Optional backups (up to _5), used only while the keys above are out of quota.
+# Each Google project has its own quota, so make them in different projects.
+# GEMINI_API_KEY_2=
+# GEMINI_API_KEY_3=
+# Optional - tried first. Busy or retired models fall back automatically
+# (gemini-flash-lite-latest, then gemini-3.5-flash-lite, then gemini-flash-latest).
+# GEMINI_MODEL=gemini-flash-lite-latest
+```
+
+The key is only read server-side by `/api/ai`. Without it everything else works
+and the AI tells whoever asked that it isn't switched on yet.
+
+### Admin console (`/admin`)
+
+A password-protected page for viewing, testing, backing up and rewriting the
+app's keys (Gemini, Supabase, TURN, plus a backup vault for database secrets
+the app itself never reads). It is off until `ADMIN_PASSWORD` is set (8+
+characters); with it unset every admin route answers 404.
+
+- **Local dev:** set `ADMIN_PASSWORD` in `website/.env.local`. Saves rewrite
+  `.env.local` in place and the dev server reloads them.
+- **Netlify:** set `ADMIN_PASSWORD` and `NETLIFY_AUTH_TOKEN` (User settings ->
+  Applications -> Personal access tokens) in the site's environment variables.
+  `NETLIFY_SITE_ID` is optional - Netlify's own `SITE_ID` is used otherwise.
+  Saves go to the site's environment through Netlify's API and take effect on
+  the next deploy, which the console can start. Without the token the console
+  is read-only.
+
+Sessions last 8 hours; changing `ADMIN_PASSWORD` signs everyone out. Five wrong
+passwords lock an IP out for 15 minutes.
+
 ## 📁 Project Structure
 
 ```

@@ -21,7 +21,7 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { CornerUpLeft, MoreVertical, Plus, SmilePlus, Trash2, Users } from 'lucide-react';
+import { CornerUpLeft, MoreVertical, Plus, SmilePlus, Sparkles, Trash2, Users } from 'lucide-react';
 import type { ChatMessage } from '@/types/room';
 import { AppleEmojiText } from '@/components/AppleEmoji';
 import EmojiPickerButton from '@/components/EmojiPickerButton';
@@ -326,15 +326,25 @@ function ChatMessageRow({
           transition: dragX ? undefined : 'transform 180ms ease-out',
         }}
       >
-        {!isSelf && (
-          <button
-            type="button"
-            onClick={() => onMentionUser(message.username)}
-            title={`Mention $<AppleEmojiText text={message.username} size={12} />`}
-            className="max-w-full truncate text-[10px] text-muted-foreground font-medium px-1 hover:text-primary transition-colors"
-          >
-            <AppleEmojiText text={message.username} size={12} />
-          </button>
+        {message.ai ? (
+          <span className="inline-flex items-center gap-1 px-1 text-[10px] font-semibold text-violet-300">
+            <Sparkles size={10} />
+            SyncFlix AI
+            {message.localOnly && (
+              <span className="font-normal text-muted-foreground">· only you can see this</span>
+            )}
+          </span>
+        ) : (
+          !isSelf && (
+            <button
+              type="button"
+              onClick={() => onMentionUser(message.username)}
+              title={`Mention ${message.username}`}
+              className="max-w-full truncate text-[10px] text-muted-foreground font-medium px-1 hover:text-primary transition-colors"
+            >
+              <AppleEmojiText text={message.username} size={12} />
+            </button>
+          )
         )}
 
         {/* Quote of whatever this replies to. */}
@@ -372,11 +382,13 @@ function ChatMessageRow({
               deleted
                 ? 'bg-muted/40 text-muted-foreground italic ' +
                   (isSelf ? 'rounded-br-sm' : 'rounded-bl-sm')
-                : isSelf
-                  ? 'bg-primary text-primary-foreground rounded-br-sm'
-                  : pingsMe
-                    ? 'bg-[var(--status-warning-bg)] text-foreground rounded-bl-sm ring-1 ring-[var(--status-warning)]/40'
-                    : 'bg-muted text-foreground rounded-bl-sm'
+                : message.ai
+                  ? 'bg-gradient-to-br from-violet-500/20 to-primary/10 text-foreground rounded-bl-sm ring-1 ring-violet-400/30'
+                  : isSelf
+                    ? 'bg-primary text-primary-foreground rounded-br-sm'
+                    : pingsMe
+                      ? 'bg-[var(--status-warning-bg)] text-foreground rounded-bl-sm ring-1 ring-[var(--status-warning)]/40'
+                      : 'bg-muted text-foreground rounded-bl-sm'
             } ${highlighted ? 'ring-2 ring-primary' : ''}`}
           >
             {deleted ? (

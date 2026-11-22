@@ -229,6 +229,10 @@ export interface ChatMessage {
    * outright and never leaves the client.
    */
   deleted?: boolean;
+  /** Written by SyncFlix AI rather than a person. */
+  ai?: boolean;
+  /** Shown on this client only and never sent (e.g. "AI isn't set up"). */
+  localOnly?: boolean;
 }
 
 // ─── Event Log ───────────────────────────────────────────────────────────────
@@ -249,6 +253,11 @@ export type SyncEventType =
   | 'CHAT_REACTION'
   | 'CHAT_DELETE'
   | 'CALL_REACTION'
+  // "BRB" holds - see context/roomFeatures.
+  | 'PLAYBACK_HOLD'
+  | 'PLAYBACK_HOLD_CLEAR'
+  | 'HOLD_RESUME'
+  | 'AI_MESSAGE'
   | 'HOST_TRANSFER'
   | 'WEBRTC_SIGNAL'
   // A (re)joining client asking the room where playback is, and the answer.

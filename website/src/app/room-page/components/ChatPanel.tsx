@@ -17,12 +17,24 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState, KeyboardEvent } from 'react';
-import { ArrowDown, AtSign, Bell, BellOff, MessageSquare, Send, X } from 'lucide-react';
+import {
+  ArrowDown,
+  AtSign,
+  Bell,
+  BellOff,
+  Loader2,
+  MessageSquare,
+  Send,
+  Sparkles,
+  X,
+} from 'lucide-react';
 import { useRoom } from '@/context/RoomContext';
 import type { ChatMessage, ChatReplyRef } from '@/types/room';
 import { AppleEmojiText } from '@/components/AppleEmoji';
 import EmojiPickerButton from '@/components/EmojiPickerButton';
 import AppleEmojiInput from '@/components/AppleEmojiInput';
+import { HoldButton } from '@/components/HoldBar';
+import { AI_USER_ID } from '@/context/roomFeatures';
 import ChatMessageRow from './ChatMessageRow';
 import {
   activeMentionQuery,
@@ -41,12 +53,16 @@ import {
   type NotificationPermissionState,
 } from '@/services/notifications';
 
+const AI_MENTION_TARGET: MentionTarget = { userId: AI_USER_ID, username: 'ai' };
+
 /** Mentions cost characters, so there is a little more room than a bare line. */
 const MAX_MESSAGE_LENGTH = 300;
 /** Within this far of the bottom counts as "following the conversation". */
 const AT_BOTTOM_SLACK_PX = 64;
 /** How long a jumped-to message keeps its ring. */
 const HIGHLIGHT_MS = 1600;
+/** Fewer missed messages than this is quicker to just read. */
+const CATCH_UP_MIN = 4;
 
 export default function ChatPanel() {
   const {
@@ -58,8 +74,62 @@ export default function ChatPanel() {
     currentUser,
     users,
     connectionStatus,
+    features,
   } = useRoom();
   const [input, setInput] = useState('');
+  const myIdForCatchUp = currentUser?.userId;
+
+  // ─── "Catch me up" ─────────────────────────────────────────────────────────
+  // When you come back - to the tab, or from a BRB hold - to a pile of messages
+  // you weren't there for, SyncFlix AI can give you the gist in a few lines.
+  // Marked by position in the list: everything after the mark arrived while you
+  // were away.
+  const awayMark = useRef<number | null>(null);
+  const messagesRef = useRef(chatMessages);
+  messagesRef.current = chatMessages;
+  const [missed, setMissed] = useState<ChatMessage[] | null>(null);
+  const [catchUpText, setCatchUpText] = useState<string | null>(null);
+  const [catchingUp, setCatchingUp] = useState(false);
+  const holdingSelf = features.holdingSelf;
+
+  const markAway = useCallback(() => {
+    if (awayMark.current === null) awayMark.current = messagesRef.current.length;
+  }, []);
+  const markBack = useCallback(() => {
+    const from = awayMark.current;
+    awayMark.current = null;
+    if (from === null) return;
+    const fromOthers = messagesRef.current
+      .slice(from)
+      .filter((m) => m.userId !== myIdForCatchUp && !m.localOnly && !m.deleted);
+    if (fromOthers.length >= CATCH_UP_MIN) {
+      setMissed(fromOthers);
+      setCatchUpText(null);
+    }
+  }, [myIdForCatchUp]);
+
+  useEffect(() => {
+    const onVis = () => (document.hidden ? markAway() : markBack());
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+  }, [markAway, markBack]);
+  useEffect(() => {
+    if (holdingSelf) markAway();
+    else markBack();
+  }, [holdingSelf, markAway, markBack]);
+
+  const runCatchUp = useCallback(async () => {
+    if (!missed || catchingUp) return;
+    setCatchingUp(true);
+    const text = await features.catchUp(missed);
+    setCatchingUp(false);
+    setCatchUpText(
+      text ??
+        (features.aiStatus === 'unavailable'
+          ? "SyncFlix AI isn't switched on yet - it needs a free Gemini API key."
+          : "Couldn't summarise that just now. Try again in a moment.")
+    );
+  }, [missed, catchingUp, features]);
   const [replyTo, setReplyTo] = useState<ChatReplyRef | null>(null);
   const [highlightId, setHighlightId] = useState<string | null>(null);
 
@@ -73,8 +143,13 @@ export default function ChatPanel() {
   // ─── Mention targets ───────────────────────────────────────────────────────
   // Everyone in the room resolves for *rendering* (including us, since being
   // pinged is the point), but the picker leaves us out; nobody pings themselves.
+  // SyncFlix AI rides along as "@ai", so it is offered in the picker next to
+  // @everyone and highlighted in messages like any other mention.
   const mentionTargets = useMemo<MentionTarget[]>(
-    () => users.map((user) => ({ userId: user.userId, username: user.username })),
+    () => [
+      AI_MENTION_TARGET,
+      ...users.map((user) => ({ userId: user.userId, username: user.username })),
+    ],
     [users]
   );
   const pickerTargets = useMemo(
@@ -350,21 +425,24 @@ export default function ChatPanel() {
             Chat
           </span>
         </div>
-        {permission !== 'unsupported' && (
-          <button
-            type="button"
-            onClick={handleNotifyToggle}
-            disabled={permission === 'denied'}
-            title={notifyTitle}
-            aria-label={notifyTitle}
-            aria-pressed={notifyingOn}
-            className={`shrink-0 tap-44 p-1 rounded-lg transition-colors duration-150 disabled:opacity-40 disabled:cursor-not-allowed ${
-              notifyingOn ? 'text-primary' : 'text-muted-foreground hover:text-foreground'
-            }`}
-          >
-            {notifyingOn ? <Bell size={13} /> : <BellOff size={13} />}
-          </button>
-        )}
+        <div className="flex items-center gap-1.5">
+          <HoldButton />
+          {permission !== 'unsupported' && (
+            <button
+              type="button"
+              onClick={handleNotifyToggle}
+              disabled={permission === 'denied'}
+              title={notifyTitle}
+              aria-label={notifyTitle}
+              aria-pressed={notifyingOn}
+              className={`shrink-0 tap-44 p-1 rounded-lg transition-colors duration-150 disabled:opacity-40 disabled:cursor-not-allowed ${
+                notifyingOn ? 'text-primary' : 'text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              {notifyingOn ? <Bell size={13} /> : <BellOff size={13} />}
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Messages */}
@@ -420,6 +498,51 @@ export default function ChatPanel() {
 
       {/* Composer */}
       <div className="px-3 pb-3 pt-2 border-t border-border shrink-0">
+        {features.aiStatus === 'thinking' && (
+          <p className="mb-2 flex items-center gap-1.5 text-[10px] text-violet-300 fade-in-up">
+            <Sparkles size={11} className="animate-pulse" /> SyncFlix AI is thinking...
+          </p>
+        )}
+        {missed && (
+          <div className="mb-2 rounded-xl border border-violet-400/30 bg-gradient-to-br from-violet-500/15 to-primary/5 px-3 py-2 fade-in-up">
+            <div className="flex items-center gap-2">
+              <Sparkles size={12} className="shrink-0 text-violet-300" />
+              {catchUpText ? (
+                <span className="text-[10px] font-semibold text-violet-300">
+                  While you were away
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  onClick={runCatchUp}
+                  disabled={catchingUp}
+                  className="text-[11px] font-semibold text-foreground hover:text-violet-200 disabled:opacity-70"
+                >
+                  {catchingUp ? (
+                    <span className="inline-flex items-center gap-1.5">
+                      <Loader2 size={11} className="animate-spin" /> Catching you up...
+                    </span>
+                  ) : (
+                    `Catch me up on ${missed.length} messages`
+                  )}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setMissed(null)}
+                aria-label="Dismiss"
+                className="ml-auto shrink-0 text-muted-foreground hover:text-foreground"
+              >
+                <X size={12} />
+              </button>
+            </div>
+            {catchUpText && (
+              <p className="mt-1 text-[11px] leading-relaxed text-foreground">
+                <AppleEmojiText text={catchUpText} size={12} />
+              </p>
+            )}
+          </div>
+        )}
         {notSent && !online && (
           <p role="status" className="mb-2 text-[10px] text-[var(--status-warning)] fade-in-up">
             Not sent - you&apos;re not connected to the room. Send it again once you&apos;re back.
@@ -473,17 +596,28 @@ export default function ChatPanel() {
                   <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-secondary text-[9px] font-bold uppercase text-foreground">
                     {target.userId === MENTION_EVERYONE ? (
                       <AtSign size={11} className="text-primary" />
+                    ) : target.userId === AI_USER_ID ? (
+                      <Sparkles size={12} className="text-violet-300" />
                     ) : (
                       target.username.slice(0, 2)
                     )}
                   </span>
                   <span className="min-w-0">
                     <span className="block text-xs font-semibold text-foreground truncate">
-                      <AppleEmojiText text={target.username} size={13} />
+                      {target.userId === AI_USER_ID ? (
+                        'ai'
+                      ) : (
+                        <AppleEmojiText text={target.username} size={13} />
+                      )}
                     </span>
                     {target.userId === MENTION_EVERYONE && (
                       <span className="block text-[9px] text-muted-foreground">
                         Ping everyone in the room
+                      </span>
+                    )}
+                    {target.userId === AI_USER_ID && (
+                      <span className="block text-[9px] text-muted-foreground">
+                        Ask SyncFlix AI anything
                       </span>
                     )}
                   </span>
@@ -506,7 +640,7 @@ export default function ChatPanel() {
               onClick={(e) => refreshMention(e.currentTarget.value, e.currentTarget.selectionStart)}
               onBlur={() => setMention(null)}
               onKeyDown={handleKeyDown}
-              placeholder={replyTo ? `Reply to ${replyTo.username}...` : 'Message...'}
+              placeholder={replyTo ? `Reply to ${replyTo.username}...` : 'Message... (try @ai)'}
               maxLength={MAX_MESSAGE_LENGTH}
               // text-base below sm keeps iOS from zooming the room in the
               // moment this is focused; see .input-field for the full note.

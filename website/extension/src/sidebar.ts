@@ -63,6 +63,32 @@ let width = DEFAULT_WIDTH;
  */
 let pendingCall: CallHandoff | null = null;
 
+/**
+ * The launcher pill's lifetime on this page. The worker says when the offer
+ * ends (the room tab closed and nothing replaced it); the page keeps the timer
+ * itself, because by then the worker may well be asleep.
+ */
+let offerTimer: number | null = null;
+/** Room code the user dismissed the pill for, on this page. */
+let dismissedCode: string | null = null;
+
+function setOfferDeadline(until: number | null | undefined): void {
+  if (offerTimer !== null) window.clearTimeout(offerTimer);
+  offerTimer = null;
+  if (typeof until !== 'number') return;
+  const endOffer = () => {
+    offerTimer = null;
+    // A docked or collapsed panel is itself a live room surface; only a bare
+    // launcher goes.
+    if (mode !== 'hidden') return;
+    roomInfo = null;
+    render();
+  };
+  const left = until - Date.now();
+  if (left <= 0) endOffer();
+  else offerTimer = window.setTimeout(endOffer, left);
+}
+
 // ─── Port to the service worker ──────────────────────────────────────────────
 
 let port: chrome.runtime.Port | null = null;
@@ -79,12 +105,15 @@ function connect(): void {
     if (msg.type === 'ROOM_INFO') {
       const changed = roomInfo?.code !== msg.payload.code || roomInfo?.userId !== msg.payload.userId;
       roomInfo = msg.payload;
+      if (changed) dismissedCode = null;
+      setOfferDeadline(msg.offerUntil);
       // A different room (or a different person) in the same tab means the
       // frame we're showing belongs to someone else's session.
       if (changed && mode !== 'hidden') dock(true);
       else render();
     } else if (msg.type === 'OPEN_SIDEBAR') {
       if (msg.payload) roomInfo = msg.payload;
+      setOfferDeadline(null);
       pendingCall = msg.call ?? null;
       dock(false);
     } else if (msg.type === 'CLOSE_SIDEBAR') {
@@ -92,6 +121,7 @@ function connect(): void {
     } else if (msg.type === 'FORGET_ROOM') {
       // The room is over for this user: no panel, and no launcher offering it.
       roomInfo = null;
+      setOfferDeadline(null);
       undock();
     }
   });
@@ -182,6 +212,7 @@ let host: HTMLElement | null = null;
 let shadow: ShadowRoot | null = null;
 let panel: HTMLElement | null = null;
 let pill: HTMLButtonElement | null = null;
+let launcher: HTMLElement | null = null;
 let frame: HTMLIFrameElement | null = null;
 let notice: HTMLElement | null = null;
 
@@ -215,7 +246,7 @@ const HOST_STYLE = `
      stops it there. Deliberately not on :host: a rule there would outrank the
      UA stylesheet that hides a closed popover, and the panel could never be
      put away. */
-  .panel, .pill {
+  .panel, .launcher, .pill, .dismiss {
     all: initial;
     box-sizing: border-box;
     font-family: ui-sans-serif, system-ui, 'Segoe UI', sans-serif;
@@ -238,6 +269,9 @@ const HOST_STYLE = `
   /* Off-screen rather than removed: collapsing must not drop you out of the
      call, so the frame keeps running with its audio and connections intact. */
   .panel.away { transform: translateX(100%); pointer-events: none; }
+  /* Its shadow is cast leftwards, so a panel parked off-screen still laid a
+     grey strip down the page's right edge. */
+  .panel:not(.open) { box-shadow: none; }
 
   .grip {
     flex: none;
@@ -304,11 +338,38 @@ const HOST_STYLE = `
     color: #06281c;
   }
 
-  .pill {
+  .launcher {
     position: absolute;
     inset-block-end: 22px;
     inset-inline-end: 22px;
     display: none;
+    align-items: center;
+    gap: 6px;
+    pointer-events: auto;
+  }
+  .launcher.show { display: inline-flex; }
+  .dismiss {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    inline-size: 26px;
+    block-size: 26px;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: rgba(10, 10, 15, 0.92);
+    color: #8b8b96;
+    cursor: pointer;
+    opacity: 0;
+    transition: opacity 140ms ease, color 140ms ease;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+  }
+  .dismiss svg { inline-size: 12px; block-size: 12px; display: block; }
+  .dismiss:hover { color: #e7e7ec; }
+  .launcher:hover .dismiss, .dismiss:focus-visible { opacity: 1; }
+  @media (hover: none) { .dismiss { opacity: 1; } }
+  .launcher.collapsed .dismiss { display: none; }
+  .pill {
+    display: inline-flex;
     align-items: center;
     gap: 8px;
     padding: 9px 14px 9px 11px;
@@ -324,7 +385,6 @@ const HOST_STYLE = `
     pointer-events: auto;
     box-shadow: 0 8px 26px rgba(0, 0, 0, 0.5);
   }
-  .pill.show { display: inline-flex; }
   .pill:hover { border-color: rgba(110, 231, 183, 0.5); }
   .pill svg { inline-size: 17px; block-size: 17px; display: block; flex: none; }
   .pill .code {
@@ -373,6 +433,9 @@ function ensureHost(): void {
 
   panel.append(grip, notice);
 
+  launcher = document.createElement('div');
+  launcher.className = 'launcher';
+
   pill = document.createElement('button');
   pill.className = 'pill';
   pill.type = 'button';
@@ -381,7 +444,23 @@ function ensureHost(): void {
     else dock(false);
   });
 
-  shadow.append(style, panel, pill);
+  // Not watching together this time: put the offer away on this page. A
+  // collapsed panel can't be dismissed this way - it's a live call, and the
+  // pill is the only way back to it.
+  const dismiss = document.createElement('button');
+  dismiss.className = 'dismiss';
+  dismiss.type = 'button';
+  dismiss.title = 'Hide';
+  dismiss.setAttribute('aria-label', 'Hide the SyncFlix button on this page');
+  dismiss.innerHTML =
+    '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>';
+  dismiss.addEventListener('click', () => {
+    dismissedCode = roomInfo?.code ?? null;
+    render();
+  });
+
+  launcher.append(pill, dismiss);
+  shadow.append(style, panel, launcher);
   // Appended to <html>, not <body>: a streaming SPA re-rendering its body must
   // not take the sidebar (and the live call inside it) down with it.
   document.documentElement.appendChild(host);
@@ -686,6 +765,7 @@ function render(): void {
       shadow = null;
       panel = null;
       pill = null;
+      launcher = null;
       frame = null;
       notice = null;
     }
@@ -693,7 +773,7 @@ function render(): void {
   }
 
   ensureHost();
-  if (!panel || !pill) return;
+  if (!panel || !pill || !launcher) return;
 
   panel.classList.toggle('open', mode === 'docked');
   panel.classList.toggle('away', mode !== 'docked');
@@ -708,8 +788,12 @@ function render(): void {
     if (frameFailed) renderNotice();
   }
 
-  const showPill = mode !== 'docked' && roomInfo !== null;
-  pill.classList.toggle('show', showPill);
+  const showPill =
+    mode !== 'docked' &&
+    roomInfo !== null &&
+    (mode === 'collapsed' || dismissedCode !== roomInfo.code);
+  launcher.classList.toggle('show', showPill);
+  launcher.classList.toggle('collapsed', mode === 'collapsed');
   if (showPill) {
     pill.innerHTML = `${LOGO_SVG}<span>${mode === 'collapsed' ? 'Show SyncFlix' : 'Watch together'}</span><span class="code">${escapeHtml(roomInfo!.code)}</span>`;
   }

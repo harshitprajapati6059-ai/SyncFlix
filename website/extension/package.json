@@ -1,6 +1,6 @@
 {
   "name": "syncflix-extension",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "private": true,
   "description": "SyncFlix browser extension - controls video playback, driven by the SyncFlix website.",
   "scripts": {

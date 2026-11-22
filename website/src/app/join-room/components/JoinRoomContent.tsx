@@ -9,6 +9,7 @@ import { getRoomByCode, RoomLookupError, type ConnectionProblem } from '@/servic
 import { isValidRoomCodeFormat, normalizeRoomCode } from '@/utils/roomCode';
 import { generateUserId, generateUsername } from '@/utils/username';
 import { grantRoomEntry, setSessionIdentity } from '@/utils/session';
+import AppleEmojiInput from '@/components/AppleEmojiInput';
 
 type ErrorType =
   'invalid_format' | 'not_found' | 'expired' | 'name_taken' | ConnectionProblem | null;
@@ -245,10 +246,10 @@ export default function JoinRoomContent() {
               Your name
             </label>
             <div className="relative">
-              <div className="absolute inset-y-0 left-3.5 flex items-center pointer-events-none">
+              <div className="absolute inset-y-0 left-3.5 z-10 flex items-center pointer-events-none">
                 <User size={15} className="text-muted-foreground" />
               </div>
-              <input
+              <AppleEmojiInput
                 ref={nameRef}
                 id="display-name"
                 type="text"
@@ -269,7 +270,7 @@ export default function JoinRoomContent() {
                 onClick={() => setUsername(generateUsername())}
                 disabled={isLoading}
                 title="Suggest another name"
-                className="absolute inset-y-0 right-2 flex items-center text-muted-foreground hover:text-primary transition-colors duration-150 disabled:opacity-40"
+                className="absolute inset-y-0 right-2 z-10 flex items-center text-muted-foreground hover:text-primary transition-colors duration-150 disabled:opacity-40"
               >
                 <RefreshCw size={14} />
               </button>

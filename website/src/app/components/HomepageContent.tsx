@@ -8,6 +8,7 @@ import SyncLogo from '@/components/ui/SyncLogo';
 import { createRoom } from '@/services/roomService';
 import { generateUserId, generateUsername } from '@/utils/username';
 import { grantRoomEntry, setSessionIdentity } from '@/utils/session';
+import AppleEmojiInput from '@/components/AppleEmojiInput';
 
 export default function HomepageContent() {
   const router = useRouter();
@@ -104,10 +105,10 @@ export default function HomepageContent() {
             Your name
           </label>
           <div className="relative mt-1.5">
-            <div className="absolute inset-y-0 left-3.5 flex items-center pointer-events-none">
+            <div className="absolute inset-y-0 left-3.5 z-10 flex items-center pointer-events-none">
               <User size={15} className="text-muted-foreground" />
             </div>
-            <input
+            <AppleEmojiInput
               id="display-name"
               type="text"
               value={username}
@@ -127,7 +128,7 @@ export default function HomepageContent() {
               disabled={isCreating}
               title="Suggest another name"
               aria-label="Suggest another name"
-              className="absolute inset-y-0 right-2 flex items-center text-muted-foreground hover:text-primary transition-colors duration-150 disabled:opacity-40"
+              className="absolute inset-y-0 right-2 z-10 flex items-center text-muted-foreground hover:text-primary transition-colors duration-150 disabled:opacity-40"
             >
               <RefreshCw size={14} />
             </button>

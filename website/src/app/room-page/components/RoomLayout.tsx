@@ -17,6 +17,7 @@ import PlaybackPanel from './PlaybackPanel';
 import UsersPanel from './UserPanel';
 import EventLogPanel from './EventLogPanel';
 import ChatPanel from './ChatPanel';
+import { HoldBar } from '@/components/HoldBar';
 import ExtensionPanel from './ExtensionPanel';
 import WatchModePanel from './WatchModePanel';
 import InPagePlayer from './InPagePlayer';
@@ -263,6 +264,7 @@ export default function RoomLayout() {
   if (callMaximized) {
     return (
       <div className="flex-1 min-h-0 overflow-hidden">
+        <HoldBar topClassName="top-[4.75rem] md:top-16" />
         <VideoCallPanel maximized onToggleMaximize={() => setCallMaximized(false)} />
       </div>
     );
@@ -275,13 +277,14 @@ export default function RoomLayout() {
     // you switch between constantly belong under the thumb that is already
     // there. From md up this is the original row and the bar is not rendered.
     <div className="flex-1 flex flex-col md:flex-row min-h-0 overflow-hidden">
+      <HoldBar topClassName="top-[4.75rem] md:top-16" />
       {/* Below md the two columns are themselves stops on the tab bar, so they
           stack and slide the way the panels inside the right one do, and this
           holds them. From md they belong side by side in the row above, so it
           steps out of the layout entirely (`md:contents`) and hands its
           children back - rather than becoming a wrapper the row has to be
           taught about. */}
-      <div className="pane-track flex flex-1 min-h-0 overflow-hidden md:contents">
+      <div className="pane-track flex flex-1 min-h-0 overflow-clip md:contents">
         {/* Left column - playback + extension.
             The cards above playback are fixed-height by nature (a 16:9 player
             most of all), so they can outgrow the column on their own. The scroll
@@ -407,7 +410,7 @@ export default function RoomLayout() {
           />
 
           {/* Tab content */}
-          <div className="pane-track flex-1 min-h-0 overflow-hidden">
+          <div className="pane-track flex-1 min-h-0 overflow-clip">
             {RIGHT_ORDER.map((id, index) => (
               <div
                 key={`panel-${id}`}

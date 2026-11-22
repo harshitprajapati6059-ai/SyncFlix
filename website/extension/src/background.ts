@@ -96,10 +96,15 @@ const WATCH_MODE_TTL_MS = 12 * 60 * 60 * 1000;
 
 /**
  * How long a room stays on offer (the launcher pill on every streaming page)
- * after the last time any room surface was open. Without a limit, a room from
- * last week kept its "Watch together" pill on every YouTube page for good.
+ * after the last room surface - a room tab or the docked panel - closed.
+ *
+ * The pill is for someone who is in a room right now. It used to stay up for
+ * twelve hours after the room tab went, so anyone who had used SyncFlix once
+ * that day carried a "Watch together" button over every YouTube video they
+ * watched alone afterwards. Now it lasts only as long as a page reload, an
+ * episode change or switching tabs needs to bridge.
  */
-const ROOM_TTL_MS = 12 * 60 * 60 * 1000;
+const ROOM_OFFER_GRACE_MS = 2 * 60 * 1000;
 /** Refreshing the "room last seen" stamp more often than this is pointless writes. */
 const ROOM_SEEN_WRITE_MS = 60 * 1000;
 
@@ -147,8 +152,8 @@ const ready: Promise<void> = Promise.all([
     const saved = stored?.[ROOM_INFO_KEY] as RoomInfo | undefined;
     if (saved) roomInfo = saved;
     const seen = Number(stored?.[ROOM_SEEN_KEY]);
-    // A room stored before the stamp existed counts as seen just now, once.
-    roomSeenAt = Number.isFinite(seen) && seen > 0 ? seen : Date.now();
+    // No stamp means no record of the room being open recently: not on offer.
+    roomSeenAt = Number.isFinite(seen) && seen > 0 ? seen : 0;
 
     const approved = stored?.[APPROVED_ORIGINS_KEY];
     if (Array.isArray(approved)) {
@@ -233,16 +238,26 @@ function roomSurfaceOpen(): boolean {
   return liveCompanionTabs().length > 0;
 }
 
-/** The room to offer, or null once it has gone stale (see ROOM_TTL_MS). */
+/** The room to offer, or null once nobody is in it here (see ROOM_OFFER_GRACE_MS). */
 function knownRoom(): RoomInfo | null {
   if (!roomInfo) return null;
-  if (roomSurfaceOpen() || Date.now() - roomSeenAt < ROOM_TTL_MS) return roomInfo;
+  if (roomSurfaceOpen() || Date.now() - roomSeenAt < ROOM_OFFER_GRACE_MS) return roomInfo;
   return null;
 }
 
-function touchRoomSeen(): void {
+/**
+ * When a page's launcher should take itself down: null while a room surface is
+ * open (offer stands), otherwise the end of the grace period. Sent with the
+ * room so each page runs its own timer - a suspended worker can't be relied on
+ * to come back and say so.
+ */
+function offerUntil(): number | null {
+  return roomSurfaceOpen() ? null : roomSeenAt + ROOM_OFFER_GRACE_MS;
+}
+
+function touchRoomSeen(force = false): void {
   roomSeenAt = Date.now();
-  if (roomSeenAt - roomSeenWrittenAt < ROOM_SEEN_WRITE_MS) return;
+  if (!force && roomSeenAt - roomSeenWrittenAt < ROOM_SEEN_WRITE_MS) return;
   roomSeenWrittenAt = roomSeenAt;
   void chrome.storage.local.set({ [ROOM_SEEN_KEY]: roomSeenAt });
 }
@@ -299,7 +314,12 @@ function setRoomInfo(next: RoomInfo): void {
     roomInfo.username === next.username &&
     roomInfo.role === next.role &&
     roomInfo.origin === next.origin;
-  if (same) return;
+  if (same) {
+    // Same room, but this may be a room tab reopening after the offer started
+    // running down - the pages need to hear that it stands again.
+    pushRoomInfoToSidebars();
+    return;
+  }
 
   roomInfo = next;
   void chrome.storage.local.set({ [ROOM_INFO_KEY]: next });
@@ -321,7 +341,7 @@ function forgetRoom(): void {
 function pushRoomInfoToSidebars(): void {
   const room = knownRoom();
   if (!room) return;
-  const msg: PortMessage = { type: 'ROOM_INFO', payload: room };
+  const msg: PortMessage = { type: 'ROOM_INFO', payload: room, offerUntil: offerUntil() };
   sidebarPorts.forEach((port) => port.postMessage(msg));
 }
 
@@ -567,7 +587,12 @@ chrome.runtime.onConnect.addListener((port) => {
         if (registry.get(key) === port) registry.delete(key);
         if (port.name === BRIDGE_PORT) prunePending(origin);
         // The room was open until just now: its offer runs from here.
-        if (wasSurface) touchRoomSeen();
+        if (wasSurface) {
+          // Written straight away: a worker woken later must count the grace
+          // from this moment, not from a stamp up to a minute older.
+          touchRoomSeen(true);
+          pushRoomInfoToSidebars();
+        }
         if (port.name === COMPANION_PORT) {
           refreshActivePlayer();
           broadcastState();
@@ -586,7 +611,11 @@ chrome.runtime.onConnect.addListener((port) => {
       // navigation.
       const room = knownRoom();
       if (room) {
-        port.postMessage({ type: 'ROOM_INFO', payload: room } satisfies PortMessage);
+        port.postMessage({
+          type: 'ROOM_INFO',
+          payload: room,
+          offerUntil: offerUntil(),
+        } satisfies PortMessage);
         redock(port);
       }
       // A companion in this tab may only now count as live.

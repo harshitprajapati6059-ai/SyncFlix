@@ -9,8 +9,7 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import { mayContainEmoji, segmentEmojiText } from './AppleEmoji';
-import { appleEmojiUrlFromFile } from '@/services/emojiAssets';
+import { mayContainEmoji } from './emojiQuick';
 
 /**
  * A text <input> whose emoji show as Apple art while you type.
@@ -32,6 +31,21 @@ import { appleEmojiUrlFromFile } from '@/services/emojiAssets';
  * renders exactly as a normal input. On Apple devices the system font already
  * is Apple's set, so it never switches on there.
  */
+
+// The segmenter and the emoji index are loaded the first time a field actually
+// holds an emoji, so a page with a plain name field (start, join) doesn't ship
+// them up front. In the room they are already loaded and this resolves at once.
+type Segment = { text: string } | { file: string; char: string };
+let lib: { segment: (t: string) => Segment[]; url: (file: string) => string } | null = null;
+let libPromise: Promise<void> | null = null;
+function loadLib(): Promise<void> {
+  libPromise ??= Promise.all([import('./AppleEmoji'), import('@/services/emojiAssets')]).then(
+    ([a, b]) => {
+      lib = { segment: a.segmentEmojiText, url: b.appleEmojiUrlFromFile };
+    }
+  );
+  return libPromise;
+}
 
 type Metrics = {
   font: string;
@@ -83,7 +97,15 @@ export const AppleEmojiInput = forwardRef<HTMLInputElement, Props>(function Appl
   useEffect(() => setNativeIsApple(isApplePlatform()), []);
 
   const text = typeof value === 'string' ? value : String(value ?? '');
-  const segments = useMemo(() => (mayContainEmoji(text) ? segmentEmojiText(text) : null), [text]);
+  const maybe = mayContainEmoji(text);
+  const [libReady, setLibReady] = useState(lib !== null);
+  useEffect(() => {
+    if (maybe && !libReady) void loadLib().then(() => setLibReady(true));
+  }, [maybe, libReady]);
+  const segments = useMemo(
+    () => (maybe && libReady && lib ? lib.segment(text) : null),
+    [text, maybe, libReady]
+  );
   const active = !nativeIsApple && !!segments?.some((s) => 'file' in s);
 
   const [metrics, setMetrics] = useState<Metrics | null>(null);
@@ -139,10 +161,24 @@ export const AppleEmojiInput = forwardRef<HTMLInputElement, Props>(function Appl
 
   return (
     <span className={`relative block ${wrapperClassName ?? ''}`}>
+      <input
+        ref={inputRef}
+        value={value}
+        className={`relative w-full ${className ?? ''}`}
+        style={
+          showMirror
+            ? ({ ...style, WebkitTextFillColor: 'transparent' } as React.CSSProperties)
+            : style
+        }
+        {...rest}
+      />
       {showMirror && (
         <span
           aria-hidden
-          className="pointer-events-none absolute inset-0 flex items-center overflow-hidden whitespace-pre"
+          // Over the input, not under it: a field with an opaque background
+          // (.input-field) would hide anything beneath. It draws only glyphs,
+          // so the caret and selection underneath stay visible.
+          className="pointer-events-none absolute inset-0 z-[1] flex items-center overflow-hidden whitespace-pre"
           style={{
             font: metrics.font,
             color: metrics.color,
@@ -173,7 +209,7 @@ export const AppleEmojiInput = forwardRef<HTMLInputElement, Props>(function Appl
                   }}
                 >
                   <img
-                    src={appleEmojiUrlFromFile(s.file)}
+                    src={lib!.url(s.file)}
                     alt=""
                     width={size}
                     height={size}
@@ -186,17 +222,6 @@ export const AppleEmojiInput = forwardRef<HTMLInputElement, Props>(function Appl
           </span>
         </span>
       )}
-      <input
-        ref={inputRef}
-        value={value}
-        className={`relative w-full ${className ?? ''}`}
-        style={
-          showMirror
-            ? ({ ...style, WebkitTextFillColor: 'transparent' } as React.CSSProperties)
-            : style
-        }
-        {...rest}
-      />
     </span>
   );
 });

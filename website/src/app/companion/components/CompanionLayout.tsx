@@ -21,6 +21,7 @@ import ChatPanel from '@/app/room-page/components/ChatPanel';
 import UsersPanel from '@/app/room-page/components/UserPanel';
 import VideoCallPanel from '@/app/room-page/components/VideoCallPanel';
 import { useRoom } from '@/context/RoomContext';
+import { HoldBar } from '@/components/HoldBar';
 import { useChatNotifications } from '@/hooks/useChatNotifications';
 import { collapseSidebar, closeSidebar } from '@/services/sidebarFrame';
 
@@ -78,6 +79,7 @@ export default function CompanionLayout() {
 
   return (
     <div className="flex flex-col h-dvh bg-background text-foreground overflow-hidden">
+      <HoldBar topClassName="top-14" />
       <header className="flex items-center gap-2 px-3 py-2.5 border-b border-border bg-card shrink-0">
         <SyncLogo size={20} />
         <code className="font-mono text-xs font-semibold tracking-widest bg-muted px-1.5 py-0.5 rounded">

@@ -16,6 +16,8 @@ import {
   Crown,
   Puzzle,
   Zap,
+  Coffee,
+  Sparkles,
 } from 'lucide-react';
 import gsap from 'gsap';
 import { ScrollTrigger } from 'gsap/ScrollTrigger';
@@ -125,6 +127,18 @@ const FEATURES = [
     icon: Users,
     title: 'Live presence',
     description: 'See who is in the room and whether they are in sync, connecting, or drifting.',
+  },
+  {
+    icon: Coffee,
+    title: 'BRB, the room waits',
+    description:
+      'Tap BRB and the video pauses for everyone until you are back - then a 3-2-1 and it picks up exactly where it stopped.',
+  },
+  {
+    icon: Sparkles,
+    title: 'An AI co-watcher',
+    description:
+      'Ask @ai anything mid-movie, or let it catch you up on what the chat said while you were away.',
   },
 ];
 

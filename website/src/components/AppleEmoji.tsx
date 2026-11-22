@@ -3,6 +3,7 @@
 import React, { useMemo } from 'react';
 import emojiRegexFn from 'emoji-regex';
 import { emojiFileFor, appleEmojiUrlFromFile } from '@/services/emojiAssets';
+import { mayContainEmoji } from './emojiQuick';
 
 // `char` is the emoji as it was typed. It rides along so the <img> can carry it
 // as alt text: it keeps the emoji in what a screen reader announces and in what
@@ -46,11 +47,7 @@ export function segmentEmojiText(text: string): Segment[] {
   return segments;
 }
 
-/** Cheap pre-check so plain text never pays for segmenting. */
-const MAYBE_EMOJI = /[©®‼-㊙️⃣\ud83c-\ud83e]/;
-export function mayContainEmoji(text: string): boolean {
-  return MAYBE_EMOJI.test(text);
-}
+export { mayContainEmoji } from './emojiQuick';
 
 export function AppleEmojiImg({
   file,
