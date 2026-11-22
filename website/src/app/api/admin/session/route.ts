@@ -20,6 +20,7 @@ import {
   sessionCookieValue,
 } from '@/lib/admin/auth';
 import { storeMode } from '@/lib/admin/store';
+import { recordAudit, sessionTagFor } from '@/lib/admin/audit';
 import type { AdminSessionInfo } from '@/lib/admin/keys';
 
 export const dynamic = 'force-dynamic';
@@ -58,6 +59,12 @@ export async function POST(request: Request) {
     // Slow every wrong guess down, on top of the per-IP cap.
     await new Promise((r) => setTimeout(r, 700));
     const locked = loginLockedFor(ip);
+    await recordAudit(request, locked ? 'login_locked' : 'login_failed', {
+      ok: false,
+      detail: locked
+        ? `Locked out for ${Math.ceil(locked / 60)} min after repeated wrong passwords`
+        : 'Wrong password',
+    });
     return adminJson(
       { error: locked ? 'locked' : 'wrong_password', retryAfter: locked || undefined },
       locked ? 429 : 401
@@ -66,6 +73,7 @@ export async function POST(request: Request) {
 
   clearLoginFailures(ip);
   const { value, maxAge } = sessionCookieValue();
+  await recordAudit(request, 'login', { session: sessionTagFor(value) });
   const res = adminJson({ ok: true });
   res.cookies.set(ADMIN_COOKIE, value, cookieOptions(maxAge));
   return res;
@@ -73,6 +81,7 @@ export async function POST(request: Request) {
 
 export async function DELETE(request: Request) {
   if (!isTrustedMutation(request)) return adminJson({ error: 'forbidden' }, 403);
+  if (sessionExpiry(request) !== null) await recordAudit(request, 'logout');
   const res = adminJson({ ok: true });
   res.cookies.set(ADMIN_COOKIE, '', cookieOptions(0));
   return res;

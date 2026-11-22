@@ -45,3 +45,6 @@ jest-test-results.json
 turbo/
 # Apple emoji artwork, copied from node_modules by scripts/sync-emoji.mjs
 public/emoji/
+
+# Admin console activity log (local dev)
+.admin/

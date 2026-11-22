@@ -8,6 +8,7 @@
 import { adminJson, guard } from '@/lib/admin/auth';
 import { ADMIN_KEYS, type AdminCheckResult, type AdminKeyCheck } from '@/lib/admin/keys';
 import { aiModels } from '@/lib/ai/keyPool';
+import { recordAudit } from '@/lib/admin/audit';
 import { readValues } from '@/lib/admin/store';
 
 export const dynamic = 'force-dynamic';
@@ -140,6 +141,10 @@ export async function POST(request: Request) {
             pick('NEXT_PUBLIC_SUPABASE_URL'),
             pick('NEXT_PUBLIC_SUPABASE_ANON_KEY')
           );
+    await recordAudit(request, 'test', {
+      ok: result.ok,
+      detail: `${check === 'gemini' ? 'Gemini keys' : 'Supabase'}: ${result.message}`,
+    });
     return adminJson(result);
   } catch {
     return adminJson<AdminCheckResult>({

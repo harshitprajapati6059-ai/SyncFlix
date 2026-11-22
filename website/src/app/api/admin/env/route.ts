@@ -8,6 +8,7 @@ import { adminJson, guard } from '@/lib/admin/auth';
 import { ADMIN_KEYS, invalidValue, type AdminEnvResponse } from '@/lib/admin/keys';
 import { NetlifyError, readValues, storeMode, writeValues } from '@/lib/admin/store';
 import { resetPool } from '@/lib/ai/keyPool';
+import { recordAudit } from '@/lib/admin/audit';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -33,7 +34,11 @@ export async function GET(request: Request) {
   if (blocked) return blocked;
   try {
     const { mode } = storeMode();
-    return adminJson<AdminEnvResponse>({ mode, values: await readValues() });
+    const values = await readValues();
+    // The values travel to the browser here, so this is "saw the keys".
+    // Once per session per 10 minutes: reloading the page is not news.
+    await recordAudit(request, 'view', { detail: 'Opened the keys', dedupeMs: 10 * 60 * 1000 });
+    return adminJson<AdminEnvResponse>({ mode, values });
   } catch (e) {
     return failure(e);
   }
@@ -72,7 +77,14 @@ export async function PUT(request: Request) {
     if (problem) errors[name] = problem;
     else clean[name] = value;
   }
-  if (Object.keys(errors).length) return adminJson({ error: 'invalid', errors }, 422);
+  if (Object.keys(errors).length) {
+    await recordAudit(request, 'save', {
+      ok: false,
+      keys: Object.keys(errors),
+      detail: 'Rejected: invalid values',
+    });
+    return adminJson({ error: 'invalid', errors }, 422);
+  }
   if (!Object.keys(clean).length) return adminJson({ ok: true, saved: [] });
 
   try {
@@ -81,6 +93,11 @@ export async function PUT(request: Request) {
     if (Object.keys(clean).some((k) => k.startsWith('GEMINI_'))) resetPool();
     // Names only: values never go to the logs.
     console.info('[admin] updated', Object.keys(clean).join(', '));
+    const removed = Object.keys(clean).filter((k) => clean[k] === '');
+    await recordAudit(request, 'save', {
+      keys: Object.keys(clean),
+      detail: removed.length ? `Removed ${removed.join(', ')}` : undefined,
+    });
     return adminJson({ ok: true, saved: Object.keys(clean) });
   } catch (e) {
     return failure(e);

@@ -729,6 +729,181 @@
   font-weight: 600;
 }
 
+/* ── Activity log ────────────────────────────────────────────────────────
+   A logbook, not a table: day headings, one line per event, the person's
+   device and network on the second line. Failures carry the tally colour. */
+.adm-filters {
+  display: flex;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--well);
+  border: 1px solid var(--rule);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.adm-filters::-webkit-scrollbar {
+  display: none;
+}
+.adm-filters button {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 7px;
+  color: var(--ink-3);
+  font-weight: 500;
+  font-size: 13px;
+  white-space: nowrap;
+}
+.adm-filters button:hover {
+  color: var(--ink);
+}
+.adm-filters button[aria-pressed='true'] {
+  background: var(--panel-raised);
+  color: var(--ink);
+  box-shadow: inset 0 0 0 1px var(--rule);
+}
+.adm-filters .mono {
+  font-size: 11px;
+  color: var(--ink-4);
+}
+.adm-filters .bad {
+  color: var(--tally);
+}
+.adm-log {
+  display: grid;
+}
+.adm-log-day {
+  margin: var(--s4) 0 var(--s2);
+  font: 500 11px/1 var(--mono);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ink-4);
+}
+.adm-log-day:first-child {
+  margin-top: 0;
+}
+.adm-log-row {
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr) auto;
+  gap: var(--s3);
+  align-items: start;
+  padding: var(--s3) 0;
+  border-top: 1px solid var(--rule-soft);
+}
+.adm-log-day + .adm-log-row {
+  border-top: 0;
+}
+.adm-log-icon {
+  --tone: var(--ink-3);
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  color: var(--tone);
+  background: color-mix(in srgb, var(--tone) 12%, transparent);
+}
+.adm-log-icon.good {
+  --tone: var(--phosphor);
+}
+.adm-log-icon.bad {
+  --tone: var(--tally);
+}
+.adm-log-icon.note {
+  --tone: var(--beam);
+}
+.adm-log-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px var(--s2);
+  font-weight: 500;
+  font-size: 13px;
+}
+.adm-log-title.bad {
+  color: var(--tally);
+}
+.adm-this-device {
+  padding: 2px 6px;
+  border-radius: 4px;
+  font: 600 10px/1.4 var(--mono);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--phosphor);
+  background: var(--phosphor-glow);
+}
+.adm-log-where {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px var(--s3);
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--ink-3);
+}
+.adm-log-where > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.adm-log-where .mono {
+  color: var(--ink-2);
+}
+.adm-log-detail {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--ink-3);
+}
+.adm-log-keys {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 6px;
+}
+.adm-log-keys code {
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--rule-soft);
+  font-size: 11px;
+  color: var(--ink-2);
+  word-break: break-all;
+}
+.adm-log-time {
+  font: 400 12px var(--mono);
+  color: var(--ink-3);
+  white-space: nowrap;
+  padding-top: 1px;
+}
+.adm-log-empty {
+  padding: var(--s8) 0;
+  text-align: center;
+  color: var(--ink-3);
+  font-size: 13px;
+}
+.adm-count {
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 9px;
+  display: inline-grid;
+  place-items: center;
+  font: 600 10px/1 var(--mono);
+  color: var(--ink-3);
+  background: var(--rule-soft);
+}
+.adm-count.bad {
+  color: var(--tally);
+  background: var(--tally-glow);
+}
+.adm-rail a .adm-count {
+  margin-left: auto;
+}
+
 /* Save bar: under the content column, not the middle of the window. */
 .adm-savebar {
   position: fixed;
@@ -906,6 +1081,25 @@
   }
   .adm-fingerprint {
     display: none;
+  }
+  .adm-log-row {
+    grid-template-columns: 28px minmax(0, 1fr);
+    gap: var(--s2) var(--s3);
+  }
+  .adm-log-icon {
+    width: 28px;
+    height: 28px;
+  }
+  .adm-log-time {
+    grid-column: 2;
+    grid-row: 1;
+    justify-self: end;
+    align-self: start;
+  }
+  .adm-log-row > .adm-log-body {
+    grid-column: 2;
+    grid-row: 1;
+    padding-right: 64px;
   }
   .adm-notice {
     flex-wrap: wrap;

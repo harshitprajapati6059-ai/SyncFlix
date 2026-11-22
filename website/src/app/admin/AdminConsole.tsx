@@ -23,6 +23,15 @@ import {
   Trash2,
   TriangleAlert,
   Upload,
+  LogIn,
+  Monitor,
+  Save,
+  ShieldAlert,
+  ShieldX,
+  Smartphone,
+  Tablet,
+  History,
+  Globe,
   XCircle,
 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -39,6 +48,8 @@ import {
   type AdminKeyCheck,
   type AdminKeyGroup,
   type AdminSessionInfo,
+  type AdminAuditEntry,
+  type AdminAuditResponse,
 } from '@/lib/admin/keys';
 import './admin.css';
 
@@ -56,6 +67,12 @@ async function api<T>(path: string, init?: RequestInit): Promise<{ status: numbe
 const keyByName = new Map(ADMIN_KEYS.map((k) => [k.name, k]));
 const RELAY = ADMIN_KEYS.filter((k) => k.relay).sort((a, b) => a.relay! - b.relay!);
 const RELAY_NAMES = RELAY.map((k) => k.name);
+
+/** Sections in the rail and chips: the key groups, then the activity log. */
+const NAV = [
+  ...ADMIN_KEY_GROUPS.map((g) => ({ id: g.id, title: g.title, short: g.short ?? g.title })),
+  { id: 'activity', title: 'Activity', short: 'Activity' },
+];
 
 /** Enough of a key to tell two apart, never enough to use it. */
 function fingerprint(v: string): string {
@@ -264,7 +281,9 @@ function Settings({
   const [deploying, setDeploying] = useState(false);
   const [aiStatus, setAiStatus] = useState<AdminAiStatus | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
-  const [active, setActive] = useState(ADMIN_KEY_GROUPS[0].id);
+  const [active, setActive] = useState(NAV[0].id);
+  const [audit, setAudit] = useState<AdminAuditResponse | null>(null);
+  const [auditMore, setAuditMore] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
   const readonly = session.mode === 'readonly';
   const now = useNow(30_000);
@@ -290,14 +309,45 @@ function Settings({
     }
   }, []);
 
+  const loadAudit = useCallback(async () => {
+    try {
+      const { status, data } = await api<AdminAuditResponse>('audit?limit=50');
+      if (status === 200) setAudit(data);
+    } catch {
+      // The log just stays as it was.
+    }
+  }, []);
+
+  const loadMoreAudit = async () => {
+    const last = audit?.entries[audit.entries.length - 1];
+    if (!last) return;
+    setAuditMore(true);
+    try {
+      const { status, data } = await api<AdminAuditResponse>(`audit?limit=50&before=${last.at}`);
+      if (status === 200)
+        setAudit((a) => (a ? { ...data, entries: [...a.entries, ...data.entries] } : data));
+    } finally {
+      setAuditMore(false);
+    }
+  };
+
+  /** Records an action that happens only in the browser, then refreshes the log. */
+  const logAction = useCallback(
+    (action: 'backup' | 'restore', keys?: string[]) => {
+      void api('audit', { method: 'POST', body: JSON.stringify({ action, keys }) }).then(loadAudit);
+    },
+    [loadAudit]
+  );
+
   useEffect(() => {
-    load();
+    // Keys first: loading them is itself logged, and the log should show it.
+    load().then(loadAudit);
     loadStatus();
     const t = setInterval(() => {
       if (document.visibilityState === 'visible') loadStatus();
     }, 30_000);
     return () => clearInterval(t);
-  }, [load, loadStatus]);
+  }, [load, loadStatus, loadAudit]);
 
   // Section tracking for the rail and chips.
   useEffect(() => {
@@ -308,7 +358,7 @@ function Settings({
       },
       { rootMargin: '-45% 0px -50% 0px' }
     );
-    ADMIN_KEY_GROUPS.forEach((g) => {
+    NAV.forEach((g) => {
       const el = document.getElementById(`sec-${g.id}`);
       if (el) io.observe(el);
     });
@@ -410,6 +460,7 @@ function Settings({
       }
       // Give the dev server a moment to reload the env, then refresh key health.
       setTimeout(loadStatus, 1500);
+      loadAudit();
     } catch (e) {
       toast.error(e instanceof Error ? e.message : 'Saving failed.');
     } finally {
@@ -427,6 +478,7 @@ function Settings({
       if (status !== 200) throw new Error(data.message || 'Could not start the deploy.');
       setNeedsDeploy(false);
       toast.success('Deploy started. It is live in a few minutes.');
+      loadAudit();
     } catch (e) {
       toast.error(e instanceof Error ? e.message : 'Could not start the deploy.');
     } finally {
@@ -467,6 +519,10 @@ function Settings({
     a.download = `syncflix-keys-${new Date().toISOString().slice(0, 10)}.env`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
+    logAction(
+      'backup',
+      ADMIN_KEYS.filter((k) => saved[k.name] && !saved[k.name].hidden).map((k) => k.name)
+    );
     if (hidden.length)
       toast.warning(`Not included (Netlify keeps them write-only): ${hidden.join(', ')}`);
   };
@@ -485,6 +541,7 @@ function Settings({
     if (!n) return toast.error('No SyncFlix keys found in that file.');
     setDraft((d) => ({ ...d, ...found }));
     toast.success(`Loaded ${n} key${n === 1 ? '' : 's'}. Review them, then Save.`);
+    logAction('restore', Object.keys(found));
   };
 
   const ctx: Ctx | null = saved
@@ -492,7 +549,17 @@ function Settings({
     : null;
 
   const sessionLeft = session.expiresAt ? Math.max(0, session.expiresAt - now) : null;
-  const lightsFor = (g: AdminKeyGroup) => <GroupLights group={g} valueOf={valueOf} ai={aiStatus} />;
+  const groupById = new Map(ADMIN_KEY_GROUPS.map((g) => [g.id, g]));
+  const lightsFor = (id: string) => {
+    const g = groupById.get(id);
+    if (g) return <GroupLights group={g} valueOf={valueOf} ai={aiStatus} />;
+    const failed = audit?.failedLast24h ?? 0;
+    return failed ? (
+      <span className="adm-count bad" title={`${failed} failed sign-ins in the last 24 hours`}>
+        {failed}
+      </span>
+    ) : null;
+  };
 
   return (
     <>
@@ -579,14 +646,14 @@ function Settings({
       </header>
 
       <nav className="adm-chips" aria-label="Sections">
-        {ADMIN_KEY_GROUPS.map((g) => (
+        {NAV.map((g) => (
           <a
             key={g.id}
             data-id={g.id}
             href={`#sec-${g.id}`}
             className={`adm-chip ${active === g.id ? 'active' : ''}`}
           >
-            {g.short ?? g.title} {lightsFor(g)}
+            {g.short} {lightsFor(g.id)}
           </a>
         ))}
       </nav>
@@ -595,9 +662,9 @@ function Settings({
         <aside className="adm-rail">
           <p className="adm-rail-label">Settings</p>
           <nav aria-label="Sections">
-            {ADMIN_KEY_GROUPS.map((g) => (
+            {NAV.map((g) => (
               <a key={g.id} href={`#sec-${g.id}`} className={active === g.id ? 'active' : ''}>
-                {g.title} {lightsFor(g)}
+                {g.title} {lightsFor(g.id)}
               </a>
             ))}
           </nav>
@@ -628,6 +695,19 @@ function Settings({
           </p>
 
           <div className="adm-stack">
+            {!!audit?.failedLast24h && (
+              <div className="adm-notice error" role="alert">
+                <ShieldAlert size={16} />
+                <div className="grow">
+                  {audit.failedLast24h} failed sign-in attempt
+                  {audit.failedLast24h === 1 ? '' : 's'} in the last 24 hours. If that wasn’t you,
+                  change <code>ADMIN_PASSWORD</code>; that also signs out every session.
+                </div>
+                <a className="adm-btn adm-btn-quiet" href="#sec-activity">
+                  Review
+                </a>
+              </div>
+            )}
             {readonly && (
               <div className="adm-notice">
                 <TriangleAlert size={16} />
@@ -673,12 +753,25 @@ function Settings({
                     ctx={ctx}
                     status={aiStatus}
                     now={now}
-                    onTested={loadStatus}
+                    onTested={() => {
+                      loadStatus();
+                      loadAudit();
+                    }}
                   />
                 ) : (
-                  <GroupPanel key={group.id} group={group} ctx={ctx} />
+                  <GroupPanel key={group.id} group={group} ctx={ctx} onTested={loadAudit} />
                 )
               )
+            )}
+
+            {ctx && (
+              <ActivityPanel
+                audit={audit}
+                now={now}
+                loadingMore={auditMore}
+                onMore={loadMoreAudit}
+                onRefresh={loadAudit}
+              />
             )}
           </div>
         </main>
@@ -808,7 +901,15 @@ function PanelHead({
   );
 }
 
-function GroupPanel({ group, ctx }: { group: AdminKeyGroup; ctx: Ctx }) {
+function GroupPanel({
+  group,
+  ctx,
+  onTested,
+}: {
+  group: AdminKeyGroup;
+  ctx: Ctx;
+  onTested: () => void;
+}) {
   const { checking, result, run } = useCheck(group, ctx.changes);
   const wide = group.keys.length > 2;
   return (
@@ -816,7 +917,7 @@ function GroupPanel({ group, ctx }: { group: AdminKeyGroup; ctx: Ctx }) {
       <PanelHead
         group={group}
         checking={checking}
-        onCheck={group.check ? () => run(group.check!) : undefined}
+        onCheck={group.check ? () => run(group.check!).then(onTested) : undefined}
         checkLabel="Test connection"
         icon={group.id === 'backup' ? <Lock size={15} /> : undefined}
       />
@@ -1179,6 +1280,241 @@ function AiPanel({
               {status.model}
             </span>
           )}
+        </div>
+      )}
+    </section>
+  );
+}
+
+// ─── Activity log ───────────────────────────────────────────────────────────
+
+type LogFilter = 'all' | 'signin' | 'changes' | 'failed';
+const FILTERS: { id: LogFilter; label: string; match: (e: AdminAuditEntry) => boolean }[] = [
+  { id: 'all', label: 'All', match: () => true },
+  {
+    id: 'signin',
+    label: 'Sign-ins',
+    match: (e) => e.action === 'login' || e.action === 'logout' || e.action.startsWith('login_'),
+  },
+  {
+    id: 'changes',
+    label: 'Changes',
+    match: (e) => ['save', 'restore', 'redeploy', 'backup'].includes(e.action),
+  },
+  { id: 'failed', label: 'Failed', match: (e) => !e.ok },
+];
+
+function entryTitle(e: AdminAuditEntry): string {
+  const n = e.keys?.length ?? 0;
+  switch (e.action) {
+    case 'login':
+      return 'Signed in';
+    case 'login_failed':
+      return 'Wrong password';
+    case 'login_locked':
+      return 'Locked out after wrong passwords';
+    case 'logout':
+      return 'Signed out';
+    case 'view':
+      return 'Opened the keys';
+    case 'save':
+      return e.ok ? `Saved ${n} setting${n === 1 ? '' : 's'}` : 'Save rejected';
+    case 'test':
+      return e.detail?.startsWith('Supabase') ? 'Tested the database' : 'Tested the Gemini keys';
+    case 'backup':
+      return 'Downloaded a backup';
+    case 'restore':
+      return 'Loaded a backup file';
+    case 'redeploy':
+      return e.ok ? 'Started a deploy' : 'Deploy failed to start';
+  }
+}
+
+function EntryIcon({ e }: { e: AdminAuditEntry }) {
+  const size = 15;
+  const tone = !e.ok
+    ? 'bad'
+    : e.action === 'login' || e.action === 'save' || e.action === 'redeploy'
+      ? 'good'
+      : e.action === 'test' || e.action === 'backup' || e.action === 'restore'
+        ? 'note'
+        : '';
+  const Icon =
+    e.action === 'login'
+      ? LogIn
+      : e.action === 'login_failed'
+        ? ShieldAlert
+        : e.action === 'login_locked'
+          ? ShieldX
+          : e.action === 'logout'
+            ? LogOut
+            : e.action === 'view'
+              ? Eye
+              : e.action === 'save'
+                ? Save
+                : e.action === 'test'
+                  ? FlaskConical
+                  : e.action === 'backup'
+                    ? Download
+                    : e.action === 'restore'
+                      ? Upload
+                      : Rocket;
+  return (
+    <span className={`adm-log-icon ${tone}`}>
+      <Icon size={size} />
+    </span>
+  );
+}
+
+function dayLabel(at: number, now: number): string {
+  const d = new Date(at);
+  const today = new Date(now);
+  const yesterday = new Date(now - 86_400_000);
+  const same = (a: Date, b: Date) => a.toDateString() === b.toDateString();
+  if (same(d, today)) return 'Today';
+  if (same(d, yesterday)) return 'Yesterday';
+  return d.toLocaleDateString([], {
+    weekday: 'short',
+    day: 'numeric',
+    month: 'short',
+    year: d.getFullYear() === today.getFullYear() ? undefined : 'numeric',
+  });
+}
+
+function prettyIp(ip: string): string {
+  return ip === 'local' || ip === '::1' || ip === '127.0.0.1' || ip === '::ffff:127.0.0.1'
+    ? 'This computer'
+    : ip;
+}
+
+function ActivityPanel({
+  audit,
+  now,
+  loadingMore,
+  onMore,
+  onRefresh,
+}: {
+  audit: AdminAuditResponse | null;
+  now: number;
+  loadingMore: boolean;
+  onMore: () => void;
+  onRefresh: () => void;
+}) {
+  const [filter, setFilter] = useState<LogFilter>('all');
+  const entries = audit?.entries ?? [];
+  const shown = entries.filter(FILTERS.find((f) => f.id === filter)!.match);
+  const failedCount = entries.filter((e) => !e.ok).length;
+
+  let lastDay = '';
+  const rows: React.ReactNode[] = [];
+  for (const e of shown) {
+    const day = dayLabel(e.at, now);
+    if (day !== lastDay) {
+      rows.push(
+        <div key={`d-${e.id}`} className="adm-log-day">
+          {day}
+        </div>
+      );
+      lastDay = day;
+    }
+    const DeviceIcon = e.device === 'Phone' ? Smartphone : e.device === 'Tablet' ? Tablet : Monitor;
+    const mine = !!audit?.session && e.session === audit.session;
+    rows.push(
+      <div key={e.id} className="adm-log-row">
+        <EntryIcon e={e} />
+        <div className="adm-log-body" style={{ minWidth: 0 }}>
+          <div className={`adm-log-title ${e.ok ? '' : 'bad'}`}>
+            {entryTitle(e)}
+            {mine && <span className="adm-this-device">This session</span>}
+          </div>
+          <div className="adm-log-where">
+            <span>
+              <DeviceIcon size={13} />
+              {e.browser} · {e.os}
+              {e.device === 'Phone' || e.device === 'Tablet' ? ` · ${e.device}` : ''}
+            </span>
+            <span>
+              <Globe size={13} />
+              <span className="mono">{prettyIp(e.ip)}</span>
+              {e.location && <span>· {e.location}</span>}
+            </span>
+          </div>
+          {e.detail && e.action !== 'view' && e.action !== 'login_failed' && (
+            <div className="adm-log-detail">{e.detail}</div>
+          )}
+          {!!e.keys?.length && e.action !== 'backup' && (
+            <div className="adm-log-keys">
+              {e.keys.map((k) => (
+                <code key={k}>{k}</code>
+              ))}
+            </div>
+          )}
+        </div>
+        <time
+          className="adm-log-time"
+          dateTime={new Date(e.at).toISOString()}
+          title={new Date(e.at).toLocaleString()}
+        >
+          {now - e.at < 3_600_000 ? ago(e.at, now) : clockTime(e.at)}
+        </time>
+      </div>
+    );
+  }
+
+  return (
+    <section className="adm-panel" id="sec-activity" aria-labelledby="title-activity">
+      <div className="adm-panel-head">
+        <div className="grow">
+          <h2 className="adm-panel-title" id="title-activity">
+            <History size={15} />
+            Activity
+          </h2>
+          <p className="adm-panel-sub">
+            Every sign-in, change and test, with the device and network it came from. Key names are
+            recorded; their values and passwords never are.
+          </p>
+        </div>
+        <button className="adm-btn adm-btn-quiet" onClick={onRefresh}>
+          Refresh
+        </button>
+      </div>
+      <div className="adm-panel-body">
+        <div className="adm-filters" role="group" aria-label="Filter activity">
+          {FILTERS.map((f) => (
+            <button key={f.id} aria-pressed={filter === f.id} onClick={() => setFilter(f.id)}>
+              {f.label}
+              {f.id === 'failed' && failedCount > 0 && (
+                <span className="mono bad">{failedCount}</span>
+              )}
+            </button>
+          ))}
+        </div>
+        {!audit ? (
+          <div className="adm-log-empty">
+            <Loader2 size={18} className="adm-spin" style={{ margin: '0 auto' }} />
+          </div>
+        ) : shown.length ? (
+          <div className="adm-log">{rows}</div>
+        ) : (
+          <div className="adm-log-empty">
+            {filter === 'all' ? 'Nothing recorded yet.' : 'Nothing matches this filter.'}
+          </div>
+        )}
+        {audit?.more && (
+          <button className="adm-btn adm-btn-quiet" onClick={onMore} disabled={loadingMore}>
+            {loadingMore ? <Loader2 size={14} className="adm-spin" /> : null}
+            Show older
+          </button>
+        )}
+      </div>
+      {audit && (
+        <div className="adm-panel-foot">
+          {audit.storage === 'file'
+            ? 'Kept in website/.admin/audit.jsonl on this computer'
+            : audit.storage === 'netlify'
+              ? 'Kept in Netlify Blobs for this site'
+              : 'Kept in server memory only; it resets when the server restarts'}
+          {' · newest 1,000 entries'}
         </div>
       )}
     </section>

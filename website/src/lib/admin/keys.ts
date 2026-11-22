@@ -229,3 +229,40 @@ export interface AdminEnvResponse {
   mode: AdminMode;
   values: Record<string, AdminEnvEntry>;
 }
+
+export type AdminAuditAction =
+  | 'login'
+  | 'login_failed'
+  | 'login_locked'
+  | 'logout'
+  | 'view'
+  | 'save'
+  | 'test'
+  | 'backup'
+  | 'restore'
+  | 'redeploy';
+
+/** One line of the admin activity log, as the console receives it. */
+export interface AdminAuditEntry {
+  id: string;
+  at: number;
+  action: AdminAuditAction;
+  ok: boolean;
+  detail?: string;
+  keys?: string[];
+  ip: string;
+  location?: string;
+  browser: string;
+  os: string;
+  device: 'Desktop' | 'Phone' | 'Tablet' | 'Unknown';
+  session?: string;
+}
+
+export interface AdminAuditResponse {
+  entries: AdminAuditEntry[];
+  more: boolean;
+  /** The caller's own session tag, so the console can mark "this device". */
+  session: string | null;
+  storage: 'file' | 'netlify' | 'memory' | 'unknown';
+  failedLast24h: number;
+}
