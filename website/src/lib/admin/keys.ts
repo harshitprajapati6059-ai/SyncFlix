@@ -264,5 +264,7 @@ export interface AdminAuditResponse {
   /** The caller's own session tag, so the console can mark "this device". */
   session: string | null;
   storage: 'file' | 'netlify' | 'memory' | 'unknown';
+  /** Why the shared store couldn't be used, when it couldn't. */
+  storageProblem?: string | null;
   failedLast24h: number;
 }

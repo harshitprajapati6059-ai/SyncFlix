@@ -158,24 +158,73 @@ const fileBackend: Backend = {
   },
 };
 
+/**
+ * Every storage call gets a deadline. Logging must never hold up the action it
+ * describes: a Blobs call that hung once made sign-in itself time out (504)
+ * on Netlify. Past the deadline the entry goes to memory instead.
+ */
+const STORE_TIMEOUT_MS = 3000;
+
+function withTimeout<T>(work: Promise<T>, what: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const t = setTimeout(
+      () => reject(new Error(`${what} took longer than ${STORE_TIMEOUT_MS / 1000}s`)),
+      STORE_TIMEOUT_MS
+    );
+    work.then(
+      (v) => {
+        clearTimeout(t);
+        resolve(v);
+      },
+      (e) => {
+        clearTimeout(t);
+        reject(e);
+      }
+    );
+  });
+}
+
+/** Why the shared store isn't being used, for the console to show. */
+let storageProblem: string | null = null;
+/** After a failure, skip the shared store for a while instead of paying the timeout on every call. */
+let degradedUntil = 0;
+const DEGRADED_MS = 60_000;
+function noteProblem(e: unknown) {
+  const msg = e instanceof Error ? e.message : String(e);
+  storageProblem = msg.slice(0, 200);
+  degradedUntil = Date.now() + DEGRADED_MS;
+}
+
 async function blobsBackend(): Promise<Backend | null> {
   try {
-    const { getStore } = await import('@netlify/blobs');
-    const store = getStore({ name: 'syncflix-admin-audit', consistency: 'strong' });
+    const { getStore } = await withTimeout(import('@netlify/blobs'), 'Loading Netlify Blobs');
+    let store: ReturnType<typeof getStore>;
+    try {
+      store = getStore({ name: 'syncflix-admin-audit', consistency: 'strong' });
+    } catch {
+      // Strong reads need an endpoint some runtimes don't expose; eventual
+      // consistency still works, a new entry just shows up a little later.
+      store = getStore('syncflix-admin-audit');
+    }
     const KEY = 'entries';
     const read = async () =>
-      ((await store.get(KEY, { type: 'json' })) as AuditEntry[] | null) ?? [];
+      ((await withTimeout(store.get(KEY, { type: 'json' }), 'Reading the log')) as
+        AuditEntry[] | null) ?? [];
     return {
       async append(entry) {
         const list = await read();
         list.push(entry);
-        await store.setJSON(KEY, list.slice(-MAX_ENTRIES));
+        await withTimeout(store.setJSON(KEY, list.slice(-MAX_ENTRIES)), 'Writing the log');
+        storageProblem = null;
       },
       async list() {
-        return (await read()).reverse();
+        const list = (await read()).reverse();
+        storageProblem = null;
+        return list;
       },
     };
   } catch (e) {
+    noteProblem(e);
     console.warn('[admin] audit: Netlify Blobs unavailable, keeping the log in memory', e);
     return null;
   }
@@ -183,11 +232,15 @@ async function blobsBackend(): Promise<Backend | null> {
 
 let backendPromise: Promise<Backend> | null = null;
 function backend(): Promise<Backend> {
+  if (degradedUntil > Date.now()) return Promise.resolve(memory);
   if (!backendPromise) {
     backendPromise = (async () => {
       if (process.env.NODE_ENV === 'development') return fileBackend;
-      if (process.env.NETLIFY || process.env.NETLIFY_BLOBS_CONTEXT || process.env.SITE_ID) {
-        return (await blobsBackend()) ?? memory;
+      if (onNetlify()) {
+        const blobs = await blobsBackend();
+        // Couldn't load: try again after the degraded window rather than never.
+        if (!blobs) backendPromise = null;
+        return blobs ?? memory;
       }
       return memory;
     })();
@@ -195,11 +248,17 @@ function backend(): Promise<Backend> {
   return backendPromise;
 }
 
-export function auditStorage(): 'file' | 'netlify' | 'memory' | 'unknown' {
-  if (process.env.NODE_ENV === 'development') return 'file';
-  if (process.env.NETLIFY || process.env.NETLIFY_BLOBS_CONTEXT || process.env.SITE_ID)
-    return 'netlify';
-  return 'memory';
+function onNetlify(): boolean {
+  return !!(process.env.NETLIFY || process.env.NETLIFY_BLOBS_CONTEXT || process.env.SITE_ID);
+}
+
+export function auditStorage(): {
+  storage: 'file' | 'netlify' | 'memory';
+  problem: string | null;
+} {
+  if (process.env.NODE_ENV === 'development') return { storage: 'file', problem: null };
+  if (onNetlify() && !storageProblem) return { storage: 'netlify', problem: null };
+  return { storage: 'memory', problem: storageProblem };
 }
 
 // ─── Public ─────────────────────────────────────────────────────────────────
@@ -233,22 +292,23 @@ export async function recordAudit(
     }),
     session: extra.session ?? sessionTag(request),
   };
-  if (extra.dedupeMs && entry.session) {
-    // Synchronous first, so two requests landing together can't both pass.
-    const tag = `${action}|${entry.session}`;
-    const seen = recentlyLogged.get(tag);
-    if (seen && entry.at - seen < extra.dedupeMs) return;
-    recentlyLogged.set(tag, entry.at);
-    if (recentlyLogged.size > 500) recentlyLogged.clear();
-    const recent = (await listAudit()).find(
-      (e) => e.action === action && e.session === entry.session
-    );
-    if (recent && entry.at - recent.at < extra.dedupeMs) return;
-  }
   try {
+    if (extra.dedupeMs && entry.session) {
+      // Synchronous first, so two requests landing together can't both pass.
+      const tag = `${action}|${entry.session}`;
+      const seen = recentlyLogged.get(tag);
+      if (seen && entry.at - seen < extra.dedupeMs) return;
+      recentlyLogged.set(tag, entry.at);
+      if (recentlyLogged.size > 500) recentlyLogged.clear();
+      const recent = (await listAudit()).find(
+        (e) => e.action === action && e.session === entry.session
+      );
+      if (recent && recent.at !== entry.at && entry.at - recent.at < extra.dedupeMs) return;
+    }
     await (await backend()).append(entry);
   } catch (e) {
     // Never let logging break the action it describes.
+    noteProblem(e);
     console.error('[admin] audit write failed', e);
     await memory.append(entry);
   }
@@ -256,8 +316,12 @@ export async function recordAudit(
 
 export async function listAudit(): Promise<AuditEntry[]> {
   try {
-    return await (await backend()).list();
+    const stored = await (await backend()).list();
+    // Anything that only made it to memory (a write that timed out) still shows.
+    const extra = (await memory.list()).filter((m) => !stored.some((s) => s.id === m.id));
+    return extra.length ? [...extra, ...stored].sort((a, b) => b.at - a.at) : stored;
   } catch (e) {
+    noteProblem(e);
     console.error('[admin] audit read failed', e);
     return memory.list();
   }

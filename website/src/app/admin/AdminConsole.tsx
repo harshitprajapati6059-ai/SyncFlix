@@ -1513,7 +1513,9 @@ function ActivityPanel({
             ? 'Kept in website/.admin/audit.jsonl on this computer'
             : audit.storage === 'netlify'
               ? 'Kept in Netlify Blobs for this site'
-              : 'Kept in server memory only; it resets when the server restarts'}
+              : `Kept in server memory only; it resets when the server restarts${
+                  audit.storageProblem ? ` (Netlify Blobs: ${audit.storageProblem})` : ''
+                }`}
           {' · newest 1,000 entries'}
         </div>
       )}

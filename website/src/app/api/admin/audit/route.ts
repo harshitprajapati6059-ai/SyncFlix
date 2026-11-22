@@ -25,7 +25,7 @@ export async function GET(request: Request) {
     entries: page.slice(0, limit),
     more: page.length > limit,
     session: sessionTag(request) ?? null,
-    storage: auditStorage(),
+    ...(({ storage, problem }) => ({ storage, storageProblem: problem }))(auditStorage()),
     failedLast24h: all.filter(
       (e) => e.at > day && (e.action === 'login_failed' || e.action === 'login_locked')
     ).length,
