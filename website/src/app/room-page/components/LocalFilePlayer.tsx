@@ -1,13 +1,16 @@
 'use client';
 
 /**
- * Local-file playback - everyone plays their own copy, we keep the clocks together.
+ * File playback - the host picks a file, the room watches it together.
  *
- * The file never leaves this machine: it is read off disk into a <video>
- * element through a blob: URL, at full original quality, and what crosses the
- * wire is the same few dozen bytes of timestamp the other players send. That is
- * the whole reason 4K works here when it would be hopeless over a call - there
- * is no transcode, no bitrate ladder and no network in the picture at all.
+ * The host plays the file straight off disk through a blob: URL, at full
+ * original quality. Everyone else receives the same bytes directly from the
+ * host's browser while they watch (see services/fileShare) - no upload to a
+ * server, no transcode, no bitrate ladder - and plays them through the same
+ * <video> element from a stream URL. A viewer who already has the file can
+ * play their own copy instead and skip the transfer entirely. Either way, what
+ * keeps the room together is the same few dozen bytes of timestamp the other
+ * players send.
  *
  * The sync contract mirrors `InPagePlayer` and `extension/src/player.ts`:
  *   - deliberate local actions broadcast PLAY / PAUSE / SEEK / PLAYBACK_SPEED
@@ -22,7 +25,14 @@
  * rate a few percent, which is invisible, instead of seek-jumping.
  */
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import { createPortal } from 'react-dom';
 import { AlertCircle, FileVideo, Play, Settings, Check, ChevronLeft, X } from 'lucide-react';
 import { useRoom } from '@/context/RoomContext';
@@ -40,7 +50,9 @@ import {
   subtitlesToVtt,
   SUBTITLE_EXTENSIONS,
 } from '@/services/localMedia';
+import { formatRate, streamIdFor } from '@/services/fileShare';
 import type { LocalMediaFile } from '@/types/room';
+import { ReceivePanel, ShareStrip, StreamReadout } from './FileStreamPanels';
 
 /** Position poll / local report cadence. Matches the other players. */
 const TICK_MS = 1000;
@@ -126,7 +138,19 @@ export default function LocalFilePlayer() {
     registerPositionSampler,
     subscribeRemoteSync,
     broadcastEvent,
+    fileShare,
+    hostId: hostUserId,
   } = useRoom();
+
+  // Transfer progress lives in its own store so that only this player, and not
+  // the whole room, re-renders as it moves.
+  const share = useSyncExternalStore(
+    fileShare.subscribe,
+    fileShare.getSnapshot,
+    fileShare.getSnapshot
+  );
+  const incoming = share.incoming;
+  const outgoing = share.outgoing;
 
   // A 16:9 box on a narrow screen is too short to hold the settings popover,
   // so below this width it becomes a bottom sheet instead.
@@ -168,6 +192,14 @@ export default function LocalFilePlayer() {
    * with a way through rather than a wall.
    */
   const [forcedMatch, setForcedMatch] = useState<string | null>(null);
+  /**
+   * This viewer would rather play a copy they already have than receive the
+   * host's. Streaming is the default because it needs nothing from them; this
+   * is the way out for someone with the file on disk and a slow connection.
+   */
+  const [ownCopy, setOwnCopy] = useState(false);
+  /** The stream's player has run out of received video and is waiting for more. */
+  const [streamBuffering, setStreamBuffering] = useState(false);
 
   const amHostRef = useRef(amHost);
   amHostRef.current = amHost;
@@ -179,6 +211,10 @@ export default function LocalFilePlayer() {
   activeRef.current = active;
   const subtitlesRef = useRef(subtitles);
   subtitlesRef.current = subtitles;
+  const playbackRef = useRef(playbackState);
+  playbackRef.current = playbackState;
+  /** Reloads spent recovering the current stream from an interrupted read. */
+  const streamRetries = useRef(0);
 
   // ─── Echo suppression ──────────────────────────────────────────────────────
   // Identical in shape to InPagePlayer: queued per kind, because two changes of
@@ -283,6 +319,150 @@ export default function LocalFilePlayer() {
   useEffect(() => {
     setInPageLocal(videoId, active?.title ?? null);
   }, [videoId, active?.title, setInPageLocal]);
+
+  // ─── Let go of everything the player holds ─────────────────────────────────
+  // Says nothing to the room: taking the room off its video is the host's
+  // deliberate "Change video", and is done by the caller.
+  const resetPlayer = useCallback(() => {
+    // Only files on this device own a blob: URL. A stream's URL is not ours to
+    // revoke - the transfer behind it outlives the player.
+    for (const f of filesRef.current) if (f.file) URL.revokeObjectURL(f.objectUrl);
+    for (const s of subtitlesRef.current) URL.revokeObjectURL(s.url);
+    filesRef.current = [];
+    subtitlesRef.current = [];
+    pendingSeed.current = null;
+    streamRetries.current = 0;
+    setInPageLocal(null, null);
+    setFiles([]);
+    setSubtitles([]);
+    setActiveText(null);
+    setActive(null);
+    setError(null);
+    setMenu(null);
+    setStreamBuffering(false);
+  }, [setInPageLocal]);
+
+  // ─── Streaming: the host sends ─────────────────────────────────────────────
+  // Whoever hosts with a file on this device offers it to the room. Kept up by
+  // someone who has since handed the host role on, too - the room is still
+  // watching their file, and taking it away would stop the film for everyone.
+  useEffect(() => {
+    const file = active?.file;
+    if (!active || !file) return;
+    const alreadySending = fileShare.getSnapshot().outgoing?.offer.streamId === streamIdFor(file);
+    if (!amHost && !alreadySending) return;
+    fileShare.seed(file, {
+      videoId: active.videoId,
+      title: active.title,
+      duration: active.duration,
+      width: active.width,
+      height: active.height,
+    });
+  }, [active, amHost, fileShare]);
+
+  // Closing the player ends the offer and pauses any transfer in progress.
+  // What has already arrived is kept, so reopening the player picks it up.
+  useEffect(
+    () => () => {
+      fileShare.stopSeeding();
+      fileShare.setReceiving(false);
+      fileShare.reportStalled(false);
+    },
+    [fileShare]
+  );
+
+  // ─── Streaming: everyone else receives ─────────────────────────────────────
+  const activeIsStream = active !== null && !active.file;
+  // The offer worth acting on: the one for what the room is watching.
+  const offer =
+    !amHost &&
+    share.offer &&
+    (share.offer.from === hostUserId || share.offer.videoId === hostId) &&
+    // Mid-transfer from someone else (a host handover): stay with them.
+    (!incoming || incoming.offer.from === share.offer.from)
+      ? share.offer
+      : null;
+  const offerStreamId = offer?.streamId ?? null;
+
+  // Ask what is on offer. A host announces when it starts, but that is no use
+  // to someone who walked in afterwards.
+  // Asked a few times in quick succession first: the room channel may still be
+  // connecting when this player opens, and a question sent into that is lost.
+  useEffect(() => {
+    if (amHost || offerStreamId) return;
+    fileShare.query();
+    const early = [700, 1800, 3200].map((delay) =>
+      window.setTimeout(() => fileShare.query(), delay)
+    );
+    // Beyond that, only while the room is known to be on a file - otherwise
+    // there is nothing to wait for and no reason to keep asking.
+    const timer = hostIsLocal ? window.setInterval(() => fileShare.query(), 5000) : null;
+    return () => {
+      for (const id of early) window.clearTimeout(id);
+      if (timer !== null) window.clearInterval(timer);
+    };
+  }, [amHost, offerStreamId, hostIsLocal, fileShare]);
+
+  // A different file is a fresh choice between streaming it and owning it.
+  const lastOfferId = useRef<string | null>(null);
+  useEffect(() => {
+    const previous = lastOfferId.current;
+    lastOfferId.current = offerStreamId;
+    if (previous !== null && offerStreamId !== null && previous !== offerStreamId) {
+      setOwnCopy(false);
+    }
+  }, [offerStreamId]);
+
+  // Start receiving without being asked. The head start is collected from
+  // where the room is now, so someone joining an hour in does not sit through
+  // the opening credits' worth of download first.
+  const wantStream = offerStreamId !== null && !ownCopy && !active?.file;
+  useEffect(() => {
+    if (!wantStream || !offerStreamId) return;
+    const current = fileShare.getSnapshot().offer;
+    const clock = playbackRef.current.currentTime;
+    const fraction = current && current.duration > 0 ? clock / current.duration : 0;
+    fileShare.receive(offerStreamId, fraction);
+  }, [wantStream, offerStreamId, fileShare]);
+
+  // Mount the stream once its head start is in, and let go of it the moment
+  // the transfer behind it is gone (the host changed video, or stopped).
+  const incomingUrl = incoming?.url ?? null;
+  const streamPlayable = incoming?.phase === 'ready' || incoming?.phase === 'complete';
+  useEffect(() => {
+    const current = activeRef.current;
+    if (current && !current.file) {
+      if (current.objectUrl !== incomingUrl) resetPlayer();
+      return;
+    }
+    if (current || !streamPlayable || ownCopy) return;
+    const stream = fileShare.getSnapshot().incoming;
+    if (!stream) return;
+    const from = stream.offer;
+    const file: LocalMediaFile = {
+      videoId: from.videoId,
+      title: from.title,
+      fileName: from.fileName,
+      size: from.size,
+      duration: from.duration,
+      height: from.height,
+      width: from.width,
+      objectUrl: stream.url,
+      readable: true,
+    };
+    filesRef.current = [file];
+    setFiles([file]);
+    setActive(file);
+    setError(null);
+    setPickError(null);
+  }, [incomingUrl, streamPlayable, ownCopy, active, fileShare, resetPlayer]);
+
+  /** Give up on the stream in favour of a file already on this device. */
+  const playOwnCopy = useCallback(() => {
+    setOwnCopy(true);
+    fileShare.dropIncoming();
+    if (activeRef.current && !activeRef.current.file) resetPlayer();
+  }, [fileShare, resetPlayer]);
 
   // ─── Accept a picked file ──────────────────────────────────────────────────
   const acceptFiles = useCallback(async (picked: FileList | null) => {
@@ -791,6 +971,10 @@ export default function LocalFilePlayer() {
     </p>
   );
 
+  if (!active && incoming && !ownCopy) {
+    return <ReceivePanel incoming={incoming} onOwnCopy={playOwnCopy} />;
+  }
+
   if (!active) {
     return (
       <div className="px-4 sm:px-5 pt-2">
@@ -800,10 +984,14 @@ export default function LocalFilePlayer() {
             {needsFile
               ? amHost
                 ? `The room is still playing ${hostTitle ? `"${hostTitle}"` : 'your file'}. Pick it again to pick up where everyone is - nothing is downloaded, your file stays on this device.`
-                : `The host is playing ${hostTitle ? `"${hostTitle}"` : 'a file'} from their device. Pick your own copy of it to watch along - nothing is downloaded, your file stays on this device.`
+                : offer
+                  ? `The host is streaming ${hostTitle ? `"${hostTitle}"` : 'a file'} to the room. Pick your own copy of it to play that instead - useful on a slow connection.`
+                  : `The host is playing ${hostTitle ? `"${hostTitle}"` : 'a file'} from their device. It starts streaming to you as soon as their player is open - or pick your own copy to watch right away.`
               : hostOnYouTube
                 ? 'The host is playing a YouTube video. Switch to "YouTube link" above to watch along, or pick a file of your own here.'
-                : 'Pick a video file from this device. It never leaves your computer - everyone plays their own copy and SyncFlix keeps them in step.'}
+                : amHost
+                  ? 'Pick a video file from this device. It streams straight from your browser to everyone in the room as you watch - nobody else needs the file, and nothing is uploaded to a server.'
+                  : 'Pick a video file from this device to play here. When the host picks one, it streams to you automatically.'}
           </p>
 
           <button
@@ -817,6 +1005,16 @@ export default function LocalFilePlayer() {
           </button>
 
           {pickErrorLine}
+
+          {offer && ownCopy && (
+            <button
+              type="button"
+              onClick={() => setOwnCopy(false)}
+              className="mt-3 w-full text-center text-xs font-semibold text-primary hover:underline"
+            >
+              Stream it from the host instead
+            </button>
+          )}
 
           <p className="mt-3 text-[10px] leading-snug text-muted-foreground">
             Plays at the file&rsquo;s full original quality - 4K included. Most files work, .mkv and
@@ -861,9 +1059,53 @@ export default function LocalFilePlayer() {
             if (el !== videoRef.current || nudging.current) return;
             if (Math.abs(el.playbackRate - speedRef.current) > 0.01) applySpeed(el.playbackRate);
           }}
+          onWaiting={(e) => {
+            if (e.currentTarget !== videoRef.current || !activeIsStream) return;
+            setStreamBuffering(true);
+            fileShare.reportStalled(true);
+          }}
+          onPlaying={(e) => {
+            if (e.currentTarget !== videoRef.current) return;
+            streamRetries.current = 0;
+            setStreamBuffering(false);
+            fileShare.reportStalled(false);
+          }}
+          onCanPlay={(e) => {
+            if (e.currentTarget !== videoRef.current) return;
+            setStreamBuffering(false);
+            fileShare.reportStalled(false);
+          }}
           onError={(e) => {
             const el = e.currentTarget;
-            if (el === videoRef.current) setError(describeMediaError(el, active.fileName));
+            if (el !== videoRef.current) return;
+            const code = el.error?.code;
+            // A stream read can be cut short without anything being wrong with
+            // the file - the browser restarted the worker serving it, say. The
+            // bytes are still here, so the element is simply pointed at them
+            // again, a few times, before this is called a failure.
+            if (
+              activeIsStream &&
+              (code === MediaError.MEDIA_ERR_NETWORK ||
+                code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED) &&
+              streamRetries.current < 3
+            ) {
+              streamRetries.current += 1;
+              pendingSeed.current = {
+                time: el.currentTime || playbackRef.current.currentTime,
+                play: playbackRef.current.playing,
+              };
+              window.setTimeout(() => {
+                if (videoRef.current === el) el.load();
+              }, 600 * streamRetries.current);
+              return;
+            }
+            setError(
+              activeIsStream
+                ? code === MediaError.MEDIA_ERR_NETWORK
+                  ? 'The stream from the host was interrupted and could not be picked up again. Reload the page to restart it, or play your own copy of the file.'
+                  : `This browser cannot play the file the host is streaming (${active.fileName}). It most likely uses a codec this device has no support for, such as HEVC/H.265. Try another browser, or ask the host to convert it to H.264.`
+                : describeMediaError(el, active.fileName)
+            );
           }}
         >
           {subtitles.map((sub) => (
@@ -883,12 +1125,16 @@ export default function LocalFilePlayer() {
             <button
               type="button"
               onClick={() => {
+                if (activeIsStream) {
+                  playOwnCopy();
+                  return;
+                }
                 setError(null);
                 fileInputRef.current?.click();
               }}
               className="mt-1 text-xs text-primary underline"
             >
-              Pick a different file
+              {activeIsStream ? 'Play my own copy instead' : 'Pick a different file'}
             </button>
           </div>
         )}
@@ -914,6 +1160,18 @@ export default function LocalFilePlayer() {
               Your browser needs a tap before it will start the video
             </span>
           </button>
+        )}
+
+        {/* Ran out of received video. Said in words, with the speed, because a
+            bare spinner cannot tell "slow connection" from "broken". */}
+        {activeIsStream && streamBuffering && !error && !needsGesture && incoming && (
+          <p
+            role="status"
+            className="pointer-events-none absolute top-2 left-2 max-w-[calc(100%-4rem)] truncate px-2.5 py-1.5 rounded-lg bg-black/70 backdrop-blur-sm font-mono text-[10px] text-white tabular-nums"
+          >
+            {incoming.connected ? 'Buffering' : 'Reconnecting to the host'}
+            {formatRate(incoming.rate) && ` · ${formatRate(incoming.rate)}`}
+          </p>
         )}
 
         {/* Settings. Anchored inside the player box so it follows into
@@ -1056,39 +1314,50 @@ export default function LocalFilePlayer() {
         </p>
 
         <div className="flex items-center gap-3 shrink-0">
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            disabled={probing}
-            className="text-xs text-muted-foreground hover:text-foreground transition-colors disabled:opacity-60"
-          >
-            {probing ? 'Reading file…' : showQuality ? 'Add file' : 'Add quality'}
-          </button>
+          {!activeIsStream && (
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={probing}
+              className="text-xs text-muted-foreground hover:text-foreground transition-colors disabled:opacity-60"
+            >
+              {probing ? 'Reading file…' : showQuality ? 'Add file' : 'Add quality'}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => {
-              for (const f of filesRef.current) URL.revokeObjectURL(f.objectUrl);
-              for (const s of subtitlesRef.current) URL.revokeObjectURL(s.url);
-              filesRef.current = [];
-              subtitlesRef.current = [];
-              pendingSeed.current = null;
+              if (activeIsStream) {
+                playOwnCopy();
+                return;
+              }
+              fileShare.stopSeeding();
               // In the same batch as the player letting go, so the room is
               // off the file before anything could re-declare it.
               if (amHost) clearRoomVideo();
-              setInPageLocal(null, null);
-              setFiles([]);
-              setSubtitles([]);
-              setActiveText(null);
-              setActive(null);
-              setError(null);
-              setMenu(null);
+              resetPlayer();
             }}
             className="text-xs text-muted-foreground hover:text-foreground transition-colors"
           >
-            Change video
+            {activeIsStream ? 'Play my own copy' : 'Change video'}
           </button>
         </div>
       </div>
+
+      {activeIsStream && incoming && (
+        <StreamReadout
+          incoming={incoming}
+          playhead={
+            (active.duration || playbackState.duration) > 0
+              ? playbackState.currentTime / (active.duration || playbackState.duration)
+              : null
+          }
+        />
+      )}
+
+      {outgoing && active.file && (
+        <ShareStrip outgoing={outgoing} playing={playbackState.playing} />
+      )}
 
       {pickErrorLine}
 

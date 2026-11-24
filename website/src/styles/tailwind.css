@@ -556,3 +556,38 @@
     --toast-mobile-offset-bottom: calc(78px + env(safe-area-inset-bottom));
   }
 }
+
+/* Transfer reel - the strip of cells that lights as a streamed file arrives.
+   See room-page/components/FileStreamPanels. */
+.reel-cell {
+  transition:
+    opacity 400ms ease-out,
+    background-color 400ms ease-out;
+}
+
+/* Nothing has arrived yet: a slow sweep along the strip, so "reaching for it"
+   reads differently from "stuck". */
+.reel-seeking > .reel-cell {
+  animation: reel-seek 1.8s ease-in-out infinite;
+  animation-delay: calc(var(--i) * 20ms);
+}
+
+@keyframes reel-seek {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+    background-color: var(--muted-foreground);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .reel-cell {
+    transition: none;
+  }
+  .reel-seeking > .reel-cell {
+    animation: none;
+  }
+}

@@ -352,7 +352,7 @@ export default function RoomLayout() {
                   >
                     {[
                       { id: 'youtube' as const, label: 'YouTube link' },
-                      { id: 'local' as const, label: 'File on this device' },
+                      { id: 'local' as const, label: 'Video file' },
                     ].map((option) => (
                       // Toggle buttons rather than ARIA tabs: a tablist promises
                       // arrow-key movement and a tabpanel, and this has neither.

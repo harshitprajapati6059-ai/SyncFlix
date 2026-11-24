@@ -290,6 +290,7 @@ export function probeFile(file: File): Promise<LocalMediaFile> {
     height: 0,
     width: 0,
     objectUrl,
+    file,
     readable: false,
   };
 

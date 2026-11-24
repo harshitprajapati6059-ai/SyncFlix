@@ -47,6 +47,7 @@ import { extractMentionIds } from '@/utils/mentions';
 import { createRealtimeChannel, type RealtimeChannel } from '@/services/realtimeService';
 import { createBackgroundTicker } from '@/services/backgroundTicker';
 import { createCallManager, type CallManager, type JoinPreferences } from '@/services/webrtc';
+import { createFileShareManager, type FileShareManager } from '@/services/fileShare';
 import {
   connectExtensionBridge,
   sendSyncEventToExtension,
@@ -185,6 +186,15 @@ interface RoomContextValue extends RoomContextState {
    * position at send time. Returns an unregister function.
    */
   registerPositionSampler: (sampler: PositionSampler) => () => void;
+
+  // ─── File streaming ────────────────────────────────────────────────────────
+  /**
+   * Sends the host's file to the room, and receives it for everyone else. A
+   * stable object with its own store (subscribe / getSnapshot) rather than
+   * reactive state here: transfer progress moves several times a second, and
+   * only the player showing it should re-render for that.
+   */
+  fileShare: FileShareManager;
 }
 
 /** Reads live playback position straight from the player. Null if unavailable. */
@@ -740,6 +750,8 @@ export function RoomProvider({
   });
   const [remoteStreams, setRemoteStreams] = useState<Record<string, MediaStream>>({});
   const callManagerRef = useRef<CallManager | null>(null);
+  // One per provider, alive across channel rebuilds. See RoomContextValue.fileShare.
+  const [fileShare] = useState<FileShareManager>(createFileShareManager);
 
   // ─── Call view state ───────────────────────────────────────────────────────
   // All three are this client's own view of the call and deliberately never
@@ -1088,6 +1100,7 @@ export function RoomProvider({
 
     const callManager = createCallManager(channel, identity.userId);
     callManagerRef.current = callManager;
+    fileShare.attach(channel, identity.userId);
 
     // A denied camera/mic no longer keeps you out of the call - you join
     // receive-only and can still see and hear everyone - so warn once on the
@@ -1528,6 +1541,7 @@ export function RoomProvider({
       if (handedOff) channel.releasePresence();
       callManager.destroy({ silent: handedOff });
       callManagerRef.current = null;
+      fileShare.detach();
       channel.disconnect();
       channelRef.current = null;
     };
@@ -2328,6 +2342,7 @@ export function RoomProvider({
       reportInPagePosition,
       subscribeRemoteSync,
       registerPositionSampler,
+      fileShare,
     }),
     [
       room,
@@ -2376,6 +2391,7 @@ export function RoomProvider({
       subscribeRemoteSync,
       registerPositionSampler,
       features,
+      fileShare,
     ]
   );
 

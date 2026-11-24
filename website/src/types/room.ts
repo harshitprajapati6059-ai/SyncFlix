@@ -155,8 +155,16 @@ export interface LocalMediaFile {
   height: number;
   /** Natural width in px. 0 until metadata loads. */
   width: number;
-  /** The blob: URL backing the element. Revoked when the file is dropped. */
+  /**
+   * The URL backing the element: a blob: URL for a file on this device (revoked
+   * when the file is dropped), or a stream URL for one arriving from the host.
+   */
   objectUrl: string;
+  /**
+   * The file itself, when it is on this device. Absent for a stream - which is
+   * also how the two are told apart. Kept so the host can send it to the room.
+   */
+  file?: File;
   /**
    * True once the browser has actually opened the file and reported real
    * dimensions.
@@ -260,6 +268,10 @@ export type SyncEventType =
   | 'AI_MESSAGE'
   | 'HOST_TRANSFER'
   | 'WEBRTC_SIGNAL'
+  // Host-to-viewer file streaming - see services/fileShare. FILE_SHARE says
+  // what is on offer; FILE_SIGNAL is the handshake for one viewer's connection.
+  | 'FILE_SHARE'
+  | 'FILE_SIGNAL'
   // A (re)joining client asking the room where playback is, and the answer.
   // What lets a reloaded host pick the room up instead of resetting it.
   | 'STATE_REQUEST'
