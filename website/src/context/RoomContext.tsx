@@ -37,6 +37,7 @@ import type {
   SyncEvent,
   ChatMessage,
   ChatReplyRef,
+  ChatImageRef,
   SyncEventType,
   UserRole,
   VideoCallState,
@@ -68,6 +69,8 @@ import {
 import { youTubeWatchUrl } from '@/services/youtube';
 import { warmEmojiAssets } from '@/services/emojiAssets';
 import { addressesAi, useRoomFeatures, type RoomFeatures } from './roomFeatures';
+import { readPollOptions, useChatExtras, type ChatExtras } from './chatExtras';
+import { readImageRef } from '@/services/chatMedia';
 import { toast } from 'sonner';
 import { Crown } from 'lucide-react';
 
@@ -98,14 +101,31 @@ function crownIcon() {
   return <Crown size={16} className="text-[var(--status-host)]" />;
 }
 
+/** What a chat message can carry besides its text. */
+export interface ChatAttachment {
+  /** The picture's description and its bytes; the bytes never leave this device unasked. */
+  image?: { ref: Omit<ChatImageRef, 'id'>; blob: Blob };
+  poll?: { options: string[] };
+}
+
 /** A remote sync event, delivered to the in-page player so it can apply it. */
 export type RemoteSyncHandler = (event: SyncEventType, payload: Record<string, unknown>) => void;
 
 interface RoomContextValue extends RoomContextState {
   /** "BRB" holds and SyncFlix AI. See context/roomFeatures. */
   features: RoomFeatures;
-  /** Send a chat message, optionally as a reply to another one. */
-  sendChatMessage: (message: string, replyTo?: ChatReplyRef | null) => void;
+  /** Typing indicator, polls and chat pictures. See context/chatExtras. */
+  chat: ChatExtras;
+  /**
+   * Send a chat message, optionally as a reply to another one. A picture or a
+   * poll rides along in `attach`; with a picture the text may be empty. Returns
+   * the new message's id, or null when there was nothing to send.
+   */
+  sendChatMessage: (
+    message: string,
+    replyTo?: ChatReplyRef | null,
+    attach?: ChatAttachment
+  ) => string | null;
   /** Add our reaction to a message, or take it back if it's already there. */
   toggleReaction: (messageId: string, emoji: string) => void;
   /** Drop a message from our own list only. Never leaves this client. */
@@ -147,6 +167,12 @@ interface RoomContextValue extends RoomContextState {
   /** Participants silenced *for us only* - they are not told, and can still talk to everyone else. */
   mutedUserIds: string[];
   toggleUserMuted: (userId: string) => void;
+  /**
+   * How loud each participant is *for us only*, 0 to 1. Anyone not listed is at
+   * full volume. Like muting, it is a decision about your own speakers.
+   */
+  userVolumes: Record<string, number>;
+  setUserVolume: (userId: string, volume: number) => void;
   /** Emoji currently floating over the tiles. */
   callReactions: CallReaction[];
   sendCallReaction: (emoji: string) => void;
@@ -652,7 +678,15 @@ function withDeletion(messages: ChatMessage[], messageId: string, byUserId: stri
   const next = messages.map((msg) => {
     if (msg.id !== messageId || msg.userId !== byUserId || msg.deleted) return msg;
     changed = true;
-    return { ...msg, deleted: true, message: '', reactions: {}, mentions: [] };
+    return {
+      ...msg,
+      deleted: true,
+      message: '',
+      reactions: {},
+      mentions: [],
+      image: null,
+      poll: null,
+    };
   });
   return changed ? next : messages;
 }
@@ -759,6 +793,7 @@ export function RoomProvider({
   // screen and speakers, not something to impose on the room.
   const [pinnedUserId, setPinnedUserId] = useState<string | null>(null);
   const [mutedUserIds, setMutedUserIds] = useState<string[]>([]);
+  const [userVolumes, setUserVolumes] = useState<Record<string, number>>({});
   const [callReactions, setCallReactions] = useState<CallReaction[]>([]);
 
   // ─── Host election ─────────────────────────────────────────────────────────
@@ -883,6 +918,8 @@ export function RoomProvider({
   // deciding that inside a state updater (which React may run more than once).
   const chatMessagesRef = useRef<ChatMessage[]>([]);
   chatMessagesRef.current = chatMessages;
+  /** Read by channel handlers, which are bound long before the hook below runs. */
+  const chatExtrasRef = useRef<ChatExtras | null>(null);
 
   /**
    * Whether a playback control event from `senderId` may move this room.
@@ -1457,8 +1494,11 @@ export function RoomProvider({
       // Our own message was already rendered optimistically in sendChatMessage;
       // the channel echoes it back (self:true), so skip it here to avoid a dupe.
       if (userId === identity.userId) return;
-      const text = typeof payload.message === 'string' ? payload.message : '';
-      if (!text) return;
+      const text = typeof payload.message === 'string' ? payload.message.slice(0, 2000) : '';
+      const image = readImageRef(payload.image);
+      const pollOptions = readPollOptions(payload.poll);
+      // A picture can stand on its own; anything else needs words.
+      if (!text && !image) return;
       // Fall back to a local id for anything sent by an older client that
       // predates shared ids. Reactions won't find it, but it still renders.
       const id = typeof payload.id === 'string' && payload.id ? payload.id : nextId('msg');
@@ -1477,8 +1517,13 @@ export function RoomProvider({
           replyTo,
           mentions,
           reactions: {},
+          image,
+          poll: pollOptions ? { options: pollOptions, votes: {} } : null,
         },
       ]);
+      // Asked for straight away rather than when the bubble scrolls into view:
+      // the sender is certain to be here now, and may not be later.
+      if (image) chatExtrasRef.current?.media.fetch(image, userId);
     });
 
     channel.subscribe('CHAT_REACTION', (payload, userId) => {
@@ -1519,6 +1564,10 @@ export function RoomProvider({
       if (!messageId) return;
       // withDeletion checks authorship against `userId`, so a forged event
       // naming someone else's message does nothing.
+      const target = chatMessagesRef.current.find((m) => m.id === messageId);
+      if (target?.image && target.userId === userId) {
+        chatExtrasRef.current?.media.forget(target.image.id);
+      }
       setChatMessages((prev) => withDeletion(prev, messageId, userId));
     });
 
@@ -1636,6 +1685,7 @@ export function RoomProvider({
     if (videoCallState.inCall) return;
     setPinnedUserId(null);
     setMutedUserIds([]);
+    setUserVolumes({});
     setCallReactions([]);
   }, [videoCallState.inCall]);
 
@@ -1768,6 +1818,22 @@ export function RoomProvider({
     if (previous === null || previous === hostVideo.videoId) return;
     setPlaybackState((prev) => (prev.duration ? { ...prev, duration: 0 } : prev));
   }, [hostVideo.videoId]);
+
+  // A file on offer outlives the player that picked it - closing the player,
+  // or flipping it to the YouTube source, leaves the room watching the file and
+  // the file still going out to everyone. What ends the offer is the room
+  // moving off it: a YouTube link loaded in its place, or the video removed.
+  // Keyed on the room's video *changing*, so the render in which a newly
+  // picked file has been offered but not yet become the room's video is not
+  // mistaken for the room leaving it.
+  const lastSharedRoomVideo = useRef<string | null>(null);
+  useEffect(() => {
+    const previous = lastSharedRoomVideo.current;
+    lastSharedRoomVideo.current = hostVideo.videoId;
+    if (previous === hostVideo.videoId) return;
+    const sending = fileShare.getSnapshot().outgoing;
+    if (sending && sending.offer.videoId !== hostVideo.videoId) fileShare.stopSeeding();
+  }, [hostVideo.videoId, fileShare]);
 
   // Report the host's video URL down to the extension so its popup can offer
   // an "Open video" link. Re-sent on every extension state message - the MV3
@@ -2049,6 +2115,18 @@ export function RoomProvider({
     );
   }, []);
 
+  const setUserVolume = useCallback((userId: string, volume: number) => {
+    const clamped = Math.min(1, Math.max(0, Number.isFinite(volume) ? volume : 1));
+    setUserVolumes((prev) => {
+      if ((prev[userId] ?? 1) === clamped) return prev;
+      const next = { ...prev };
+      // Full volume is the absence of a setting, so the map stays small.
+      if (clamped === 1) delete next[userId];
+      else next[userId] = clamped;
+      return next;
+    });
+  }, []);
+
   // ─── In-page player plumbing ────────────────────────────────────────────────
 
   /**
@@ -2182,24 +2260,40 @@ export function RoomProvider({
     chatMessagesRef,
     appendChat,
   });
+  const chat = useChatExtras({
+    channelRef,
+    channelEpoch: channelRef.current,
+    selfId: identity.userId,
+    roster,
+    chatMessagesRef,
+    setChatMessages,
+  });
+  chatExtrasRef.current = chat;
   const askAiRef = useRef(features.askAi);
   askAiRef.current = features.askAi;
   const isAiBusy = features.isAiBusy;
 
   const sendChatMessage = useCallback(
-    (message: string, replyTo: ChatReplyRef | null = null) => {
+    (message: string, replyTo: ChatReplyRef | null = null, attach?: ChatAttachment) => {
       const trimmed = message.trim();
-      if (!trimmed) return;
+      const pollOptions = attach?.poll ? readPollOptions(attach.poll) : null;
+      if (attach?.poll && !pollOptions) return null;
+      if (!trimmed && !attach?.image) return null;
       const id = nextMessageId(identity.userId);
+      // The picture shares the message's id: one thing to address, and the
+      // viewers' requests for it name something only we could have minted.
+      const image: ChatImageRef | null = attach?.image ? { ...attach.image.ref, id } : null;
+      if (image && attach?.image) chatExtrasRef.current?.media.add(id, attach.image.blob);
       // Mentions are resolved here, once, against the roster the sender can see,
       // and travel with the message. Re-deriving them on each client would let
       // two people disagree about who was pinged whenever presence lags.
       const mentions = extractMentionIds(trimmed, presenceRef.current);
       // Decided against the history before this message joins it.
       const forAi =
-        addressesAi(trimmed, chatMessagesRef.current, identity.userId, replyTo) ||
-        // Typed while the AI is still answering us: part of the same exchange.
-        (!replyTo && isAiBusy());
+        trimmed !== '' &&
+        (addressesAi(trimmed, chatMessagesRef.current, identity.userId, replyTo) ||
+          // Typed while the AI is still answering us: part of the same exchange.
+          (!replyTo && isAiBusy()));
       const quote: ChatReplyRef | null = replyTo
         ? { ...replyTo, message: replyTo.message.slice(0, REPLY_PREVIEW_LENGTH) }
         : null;
@@ -2216,6 +2310,8 @@ export function RoomProvider({
           replyTo: quote,
           mentions,
           reactions: {},
+          image,
+          poll: pollOptions ? { options: pollOptions, votes: {} } : null,
         },
       ]);
       channelRef.current?.broadcast('CHAT_MESSAGE', {
@@ -2223,8 +2319,12 @@ export function RoomProvider({
         message: trimmed,
         replyTo: quote,
         mentions,
+        ...(image ? { image } : {}),
+        ...(pollOptions ? { poll: { options: pollOptions } } : {}),
       });
-      if (forAi) askAiRef.current(trimmed, id);
+      // The AI reads words; a poll or a bare picture is not a question for it.
+      if (forAi && !pollOptions) askAiRef.current(trimmed, id);
+      return id;
     },
     [identity.userId, identity.username, isAiBusy]
   );
@@ -2250,6 +2350,7 @@ export function RoomProvider({
       // Guarded here as well as on receipt, so the button can never put an event
       // on the wire that every recipient would just throw away.
       if (!target || target.userId !== identity.userId || target.deleted) return;
+      if (target.image) chatExtrasRef.current?.media.forget(target.image.id);
       setChatMessages((prev) => withDeletion(prev, messageId, identity.userId));
       channelRef.current?.broadcast('CHAT_DELETE', { messageId });
     },
@@ -2297,6 +2398,7 @@ export function RoomProvider({
   const value = useMemo<RoomContextValue>(
     () => ({
       features,
+      chat,
       room,
       currentUser,
       users: roster,
@@ -2333,6 +2435,8 @@ export function RoomProvider({
       togglePinnedUser,
       mutedUserIds,
       toggleUserMuted,
+      userVolumes,
+      setUserVolume,
       callReactions,
       sendCallReaction,
       getLocalCallStream,
@@ -2381,6 +2485,8 @@ export function RoomProvider({
       togglePinnedUser,
       mutedUserIds,
       toggleUserMuted,
+      userVolumes,
+      setUserVolume,
       callReactions,
       sendCallReaction,
       getLocalCallStream,
@@ -2391,6 +2497,7 @@ export function RoomProvider({
       subscribeRemoteSync,
       registerPositionSampler,
       features,
+      chat,
       fileShare,
     ]
   );

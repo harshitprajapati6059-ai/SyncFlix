@@ -37,15 +37,23 @@ import { mayContainEmoji } from './emojiQuick';
 // them up front. In the room they are already loaded and this resolves at once.
 type Segment = { text: string } | { file: string; char: string };
 let lib: { segment: (t: string) => Segment[]; url: (file: string) => string } | null = null;
+let preload: ((sequence: string) => void) | null = null;
 let libPromise: Promise<void> | null = null;
 function loadLib(): Promise<void> {
-  libPromise ??= Promise.all([import('./AppleEmoji'), import('@/services/emojiAssets')]).then(
-    ([a, b]) => {
+  libPromise ??= Promise.all([import('./AppleEmoji'), import('@/services/emojiAssets')])
+    .then(([a, b]) => {
       lib = { segment: a.segmentEmojiText, url: b.appleEmojiUrlFromFile };
-    }
-  );
+      preload = b.preloadEmoji;
+    })
+    .catch((err) => {
+      // Forget the failure so the next field, or the next keystroke, asks again.
+      libPromise = null;
+      throw err;
+    });
   return libPromise;
 }
+
+const useIsomorphicLayoutEffect = typeof window === 'undefined' ? useEffect : useLayoutEffect;
 
 type Metrics = {
   font: string;
@@ -93,20 +101,46 @@ export const AppleEmojiInput = forwardRef<HTMLInputElement, Props>(function Appl
   useImperativeHandle(ref, () => inputRef.current as HTMLInputElement);
   const contentRef = useRef<HTMLSpanElement>(null);
 
+  // Before paint, so the first frame of a field that already holds an emoji
+  // (a saved name) is drawn the same way as every frame after it.
   const [nativeIsApple, setNativeIsApple] = useState(true);
-  useEffect(() => setNativeIsApple(isApplePlatform()), []);
+  useIsomorphicLayoutEffect(() => setNativeIsApple(isApplePlatform()), []);
 
   const text = typeof value === 'string' ? value : String(value ?? '');
   const maybe = mayContainEmoji(text);
   const [libReady, setLibReady] = useState(lib !== null);
+  const [libFailed, setLibFailed] = useState(false);
+  // Fetched as soon as a field exists on a platform that needs it, not when the
+  // first emoji is typed. Waiting for the emoji meant that emoji was drawn in
+  // the platform's own font - Segoe on Windows - for as long as the import
+  // took, and then visibly swapped for Apple's.
   useEffect(() => {
-    if (maybe && !libReady) void loadLib().then(() => setLibReady(true));
-  }, [maybe, libReady]);
+    if (nativeIsApple || libReady) return;
+    let live = true;
+    loadLib().then(
+      () => {
+        if (live) setLibReady(true);
+      },
+      () => {
+        // Offline, or a deploy swapped the chunk out from under this page. The
+        // platform's emoji is a blemish; text that never appears is a bug.
+        if (live) setLibFailed(true);
+      }
+    );
+    return () => {
+      live = false;
+    };
+  }, [nativeIsApple, libReady]);
   const segments = useMemo(
     () => (maybe && libReady && lib ? lib.segment(text) : null),
     [text, maybe, libReady]
   );
-  const active = !nativeIsApple && !!segments?.some((s) => 'file' in s);
+  const hasEmoji = !!segments?.some((s) => 'file' in s);
+  // `pending` is the gap the early import is there to close: an emoji is in the
+  // field and the code to draw it is not here yet. The text is held back for
+  // those few milliseconds rather than shown in the wrong emoji font.
+  const pending = !nativeIsApple && maybe && !libReady && !libFailed;
+  const active = !nativeIsApple && (hasEmoji || pending);
 
   const [metrics, setMetrics] = useState<Metrics | null>(null);
   useLayoutEffect(() => {
@@ -158,6 +192,11 @@ export const AppleEmojiInput = forwardRef<HTMLInputElement, Props>(function Appl
   });
 
   const showMirror = active && metrics && segments;
+  // Art for whatever is in the field, asked for the moment it is typed.
+  useEffect(() => {
+    if (!hasEmoji || !segments) return;
+    for (const s of segments) if ('file' in s) preload?.(s.char);
+  }, [hasEmoji, segments]);
 
   return (
     <span className={`relative block ${wrapperClassName ?? ''}`}>
@@ -166,9 +205,10 @@ export const AppleEmojiInput = forwardRef<HTMLInputElement, Props>(function Appl
         value={value}
         className={`relative w-full ${className ?? ''}`}
         style={
-          showMirror
-            ? ({ ...style, WebkitTextFillColor: 'transparent' } as React.CSSProperties)
-            : style
+          // `active`, not `showMirror`: the platform glyphs are hidden from the
+          // very render that first sees an emoji, whether or not the mirror has
+          // everything it needs to draw yet.
+          active ? ({ ...style, WebkitTextFillColor: 'transparent' } as React.CSSProperties) : style
         }
         {...rest}
       />

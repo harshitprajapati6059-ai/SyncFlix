@@ -10,8 +10,10 @@
  */
 
 const COMPANION_SOURCE = 'syncflix-companion';
+/** Tag on what the extension's sidebar host says back to us. */
+const SIDEBAR_HOST_SOURCE = 'syncflix-sidebar';
 
-type CompanionCommand = 'SIDEBAR_COLLAPSE' | 'SIDEBAR_CLOSE' | 'SIDEBAR_READY';
+type CompanionCommand = 'SIDEBAR_COLLAPSE' | 'SIDEBAR_CLOSE' | 'SIDEBAR_READY' | 'SIDEBAR_UNREAD';
 
 /**
  * True when this document is the docked panel rather than a room tab.
@@ -24,13 +26,50 @@ export function isSidebarFrame(): boolean {
   return window.parent !== window;
 }
 
-function send(type: CompanionCommand): void {
+function send(type: CompanionCommand, extra?: Record<string, number>): void {
   if (!isSidebarFrame()) return;
   // Addressed to '*' because the streaming site's origin isn't knowable here -
   // it differs per platform and per country. Nothing sensitive travels: these
-  // are two bare commands, and the receiving script acts on them only after
-  // checking they came from the frame it created.
-  window.parent.postMessage({ source: COMPANION_SOURCE, type }, '*');
+  // are bare commands and a pair of counts, and the receiving script acts on
+  // them only after checking they came from the frame it created.
+  window.parent.postMessage({ source: COMPANION_SOURCE, type, ...extra }, '*');
+}
+
+/**
+ * Tell the extension how many chat messages are waiting, so the pill a
+ * collapsed panel leaves behind can carry the count. Without it, collapsing
+ * the panel to watch full-width meant hearing nothing from the room until you
+ * happened to open it again.
+ */
+export function reportSidebarUnread(count: number, mentions: number): void {
+  send('SIDEBAR_UNREAD', { count, mentions });
+}
+
+/**
+ * Hear whether the panel is on screen or collapsed to its pill.
+ *
+ * Collapsing only slides the frame out of view - it keeps running, so the call
+ * survives - and nothing inside the frame changes when that happens: the
+ * document is still visible, the chat tab is still the selected tab. The
+ * extension has to say so. Returns an unsubscribe function.
+ */
+export function onSidebarVisibility(listener: (visible: boolean) => void): () => void {
+  if (!isSidebarFrame()) return () => undefined;
+  const onMessage = (event: MessageEvent) => {
+    // Only the page that frames us speaks for the panel. That page is the
+    // streaming site, which is not ours - but all it can say here is whether
+    // we are on screen, and the worst a lie does is hold back a toast.
+    if (event.source !== window.parent) return;
+    const data = event.data as { source?: string; type?: string; visible?: unknown } | null;
+    if (data?.source !== SIDEBAR_HOST_SOURCE || data.type !== 'SIDEBAR_VISIBILITY') return;
+    listener(data.visible !== false);
+  };
+  window.addEventListener('message', onMessage);
+  // The extension answers every "ready" with where the panel currently is, so
+  // saying it again is how a listener that mounted late - after the room
+  // connected, possibly after the panel was collapsed - catches up.
+  send('SIDEBAR_READY');
+  return () => window.removeEventListener('message', onMessage);
 }
 
 /**
@@ -52,7 +91,14 @@ export function collapseSidebar(): void {
   send('SIDEBAR_COLLAPSE');
 }
 
-/** Tear the panel down. The frame goes with it, which leaves the room. */
-export function closeSidebar(): void {
-  send('SIDEBAR_CLOSE');
+/**
+ * Tear the panel down. The frame goes with it, which leaves the room.
+ *
+ * `left` says the user chose to leave, rather than only putting the panel
+ * away. The extension passes that on itself: this frame is destroyed by the
+ * very message that carries it, so anything it says through its own bridge on
+ * the way out may never be delivered.
+ */
+export function closeSidebar(left = false): void {
+  send('SIDEBAR_CLOSE', left ? { left: 1 } : undefined);
 }

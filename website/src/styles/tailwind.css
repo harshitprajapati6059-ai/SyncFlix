@@ -13,7 +13,9 @@
     --accent: #38bdf8;
     --accent-foreground: #0a0a0f;
     --muted: #1e1e2e;
-    --muted-foreground: #6b6b80;
+    /* Was #6b6b80, which is 3.7:1 on --background - under the 4.5:1 that
+       small text needs, and most of what uses this is 10-12px. */
+    --muted-foreground: #9a9ab0;
     --card: #111118;
     --card-foreground: #e8e8f0;
     --border: #2a2a3a;
@@ -547,6 +549,16 @@
 :root {
   --toast-offset-bottom: 32px;
   --toast-mobile-offset-bottom: 16px;
+  /* Sonner's own defaults, for the toasts that ask for a top position. */
+  --toast-offset-top: 32px;
+  --toast-mobile-offset-top: 16px;
+}
+
+/* The docked panel raises its chat toast at the top, and its top is a header
+   and a row of tabs - the toast lands just under those rather than on them. */
+body:has([data-companion-panel]) {
+  --toast-offset-top: 100px;
+  --toast-mobile-offset-top: 100px;
 }
 
 @media (max-width: 767px) {
@@ -589,5 +601,395 @@
   }
   .reel-seeking > .reel-cell {
     animation: none;
+  }
+}
+
+/* ── Room height and the on-screen keyboard ──────────────────────────────────
+   The room fills the *visible* viewport. --app-height is written by
+   useKeyboardViewport from window.visualViewport, which is the one measure
+   that shrinks when a phone's keyboard comes up on every browser: iOS never
+   resizes the layout viewport for it, so 100dvh stays the full screen there
+   and the chat composer sat underneath the keyboard. Without the variable (no
+   JavaScript yet, or no visualViewport) this is plain 100dvh. */
+.app-viewport {
+  height: 100vh;
+  height: 100dvh;
+  height: var(--app-height, 100dvh);
+}
+
+/* With the keyboard up a phone has a third of its screen left. The tab bar is
+   no use while typing and costs a fifth of what remains, so it steps aside
+   until the keyboard goes - as does the home-indicator padding under it. */
+@media (max-width: 767px) {
+  html[data-keyboard-open] [data-phone-tabbar] {
+    display: none;
+  }
+  /* The "Chat" title row goes too. On a small phone it was a quarter of what
+     the keyboard left, spent on a label for the thing being typed into. */
+  html[data-keyboard-open] [data-chat-header] {
+    display: none;
+  }
+  html[data-keyboard-open] body:has([data-phone-tabbar]) {
+    --toast-offset-bottom: 16px;
+    --toast-mobile-offset-bottom: 16px;
+  }
+}
+
+/* ── Chat: typing dots, pictures ───────────────────────────────────────────── */
+.typing-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 9999px;
+  background: currentColor;
+  animation: typing-bounce 1.2s ease-in-out infinite;
+}
+.typing-dot:nth-child(2) {
+  animation-delay: 0.15s;
+}
+.typing-dot:nth-child(3) {
+  animation-delay: 0.3s;
+}
+@keyframes typing-bounce {
+  0%,
+  60%,
+  100% {
+    transform: translateY(0);
+    opacity: 0.45;
+  }
+  30% {
+    transform: translateY(-3px);
+    opacity: 1;
+  }
+}
+
+.chat-image-in {
+  animation: chat-image-in 220ms ease-out both;
+}
+@keyframes chat-image-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.fade-in {
+  animation: chat-image-in 160ms ease-out both;
+}
+
+/* The per-person volume slider on a call tile. */
+.volume-range {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 20px;
+  background: transparent;
+  cursor: pointer;
+  touch-action: none;
+}
+.volume-range::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 9999px;
+  background: linear-gradient(
+    to right,
+    #fff 0 var(--fill, 100%),
+    rgb(255 255 255 / 0.28) var(--fill, 100%) 100%
+  );
+}
+.volume-range::-moz-range-track {
+  height: 4px;
+  border-radius: 9999px;
+  background: rgb(255 255 255 / 0.28);
+}
+.volume-range::-moz-range-progress {
+  height: 4px;
+  border-radius: 9999px;
+  background: #fff;
+}
+.volume-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  margin-top: -5px;
+  border-radius: 9999px;
+  background: #fff;
+  box-shadow: 0 1px 3px rgb(0 0 0 / 0.5);
+}
+.volume-range::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border: 0;
+  border-radius: 9999px;
+  background: #fff;
+  box-shadow: 0 1px 3px rgb(0 0 0 / 0.5);
+}
+.volume-range:focus-visible {
+  outline: 2px solid var(--ring, #fff);
+  outline-offset: 2px;
+  border-radius: 9999px;
+}
+@media (pointer: coarse) {
+  .volume-range {
+    height: 32px;
+  }
+  .volume-range::-webkit-slider-thumb {
+    width: 20px;
+    height: 20px;
+    margin-top: -8px;
+  }
+  .volume-range::-moz-range-thumb {
+    width: 20px;
+    height: 20px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .typing-dot,
+  .chat-image-in,
+  .fade-in {
+    animation: none;
+  }
+}
+
+/* ── File player: controls and settings menu ─────────────────────────────────
+   See room-page/components/PlayerChrome. Everything here sits on moving
+   picture, which is why none of it is see-through: a translucent panel over a
+   bright frame is unreadable, and the frame changes 24 times a second. */
+.player-scrim {
+  background: linear-gradient(to top, rgb(0 0 0 / 0.82), rgb(0 0 0 / 0.45) 45%, transparent);
+}
+
+.player-btn {
+  display: inline-flex;
+  height: 2.25rem;
+  width: 2.25rem;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  border-radius: 0.5rem;
+  outline: none;
+  transition:
+    background-color 120ms ease-out,
+    transform 120ms ease-out;
+}
+.player-btn:hover {
+  background: rgb(255 255 255 / 0.14);
+}
+.player-btn:active {
+  transform: scale(0.92);
+}
+.player-btn:focus-visible {
+  box-shadow: 0 0 0 2px var(--ring);
+}
+@media (pointer: coarse) {
+  .player-btn {
+    height: 2.75rem;
+    width: 2.75rem;
+  }
+}
+
+/* The card the in-page players sit in: a header naming what is playing, the
+   picture, and (for a file) the docked control bar. */
+.player-card {
+  overflow: hidden;
+  border-radius: 0.875rem;
+  border: 1px solid var(--border);
+  background: var(--card);
+}
+.player-head {
+  border-bottom: 1px solid var(--border);
+}
+
+/* The docked bar. Solid, deep navy: it sits under the picture rather than on
+   it, so it never needs a scrim and never covers a subtitle. */
+.player-bar {
+  background: #0e1526;
+  border-top: 1px solid rgb(255 255 255 / 0.04);
+}
+/* In full screen it floats over the bottom of the picture instead. */
+[data-player-shell]:fullscreen .player-bar {
+  background: linear-gradient(to top, rgb(9 13 24 / 0.96), rgb(9 13 24 / 0.82) 70%, transparent);
+  border-top: 0;
+  padding-top: 1.5rem;
+}
+[data-player-shell]:fullscreen {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  background: #000;
+}
+
+/* "1080p", "1×": words you click, not icons to decode. */
+.player-chip {
+  display: inline-flex;
+  height: 2.25rem;
+  min-width: 2.25rem;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  padding: 0 0.5rem;
+  border-radius: 0.5rem;
+  font-size: 13px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: #fff;
+  outline: none;
+  transition:
+    background-color 120ms ease-out,
+    transform 120ms ease-out;
+}
+.player-chip:hover {
+  background: rgb(255 255 255 / 0.12);
+}
+.player-chip:active {
+  transform: scale(0.94);
+}
+.player-chip:focus-visible {
+  box-shadow: 0 0 0 2px var(--ring);
+}
+@media (pointer: coarse) {
+  .player-chip {
+    height: 2.75rem;
+  }
+}
+
+/* Timeline: thin segments at rest - one per chapter - and a bar worth aiming
+   at once you reach for it. */
+.player-rail {
+  height: 4px;
+  transition: height 120ms ease-out;
+}
+.player-segment {
+  border-radius: 9999px;
+  background: rgb(255 255 255 / 0.2);
+}
+.player-thumb {
+  transform: translate(-50%, -50%) scale(0);
+  transition: transform 120ms ease-out;
+}
+.player-track:hover .player-rail,
+.player-track:focus-visible .player-rail,
+.player-track:active .player-rail {
+  height: 6px;
+}
+.player-track:hover .player-thumb,
+.player-track:focus-visible .player-thumb,
+.player-track:active .player-thumb,
+.player-thumb.player-thumb-on {
+  transform: translate(-50%, -50%) scale(1);
+}
+.player-track:focus-visible .player-rail {
+  outline: 2px solid var(--ring);
+  outline-offset: 3px;
+  border-radius: 9999px;
+}
+@media (pointer: coarse) {
+  .player-track {
+    height: 1.75rem;
+  }
+  .player-rail {
+    height: 5px;
+  }
+  .player-thumb {
+    transform: translate(-50%, -50%) scale(1);
+  }
+}
+
+/* Volume slides out of its button on a mouse; a phone has hardware keys. */
+.player-volume-range {
+  width: 0;
+  opacity: 0;
+  transition:
+    width 160ms ease-out,
+    opacity 160ms ease-out,
+    margin 160ms ease-out;
+}
+.player-volume:hover .player-volume-range,
+.player-volume:focus-within .player-volume-range {
+  width: 4.25rem;
+  margin: 0 0.4rem 0 0.15rem;
+  opacity: 1;
+}
+@media (pointer: coarse) {
+  .player-volume-range {
+    display: none;
+  }
+}
+
+/* The big centre button is the phone's pause; a mouse only needs it as the
+   invitation to press play. */
+.player-center {
+  transition: transform 120ms ease-out;
+}
+.player-center:active {
+  transform: translate(-50%, -50%) scale(0.92);
+}
+@media (pointer: fine) {
+  .player-center:not([data-paused]) {
+    display: none;
+  }
+}
+
+.player-flash {
+  animation: player-flash 700ms ease-out both;
+}
+@keyframes player-flash {
+  0% {
+    opacity: 0;
+    transform: scale(0.92);
+  }
+  18% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  70% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+.player-menu {
+  background: #16161f;
+  border-color: rgb(255 255 255 / 0.09);
+  box-shadow:
+    0 18px 40px -12px rgb(0 0 0 / 0.75),
+    0 0 0 1px rgb(0 0 0 / 0.4);
+  color: var(--foreground);
+}
+.player-menu-item {
+  outline: none;
+  transition: background-color 100ms ease-out;
+}
+.player-menu-item:hover,
+.player-menu-item:focus-visible {
+  background: rgb(255 255 255 / 0.07);
+}
+.player-kbd {
+  min-width: 1.4rem;
+  padding: 0.05rem 0.35rem;
+  border-radius: 0.3rem;
+  border: 1px solid rgb(255 255 255 / 0.14);
+  background: rgb(255 255 255 / 0.05);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 1.5;
+  text-align: center;
+  color: var(--foreground);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .player-flash {
+    animation-duration: 1ms;
+  }
+  .player-rail,
+  .player-thumb,
+  .player-volume-range,
+  .player-btn,
+  .player-chip {
+    transition: none;
   }
 }

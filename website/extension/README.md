@@ -77,6 +77,33 @@ How it fits together:
   document. `PlatformAdapter.dockedCss` is where a platform pins its player back
   to the box it now has; Netflix has one.
 
+What the panel does around the edges:
+
+- **Collapse** slides it away and leaves a pill; the frame keeps running, so the
+  call carries on. The room in the frame is told it is off screen
+  (`SIDEBAR_VISIBILITY`) and reports its unread count back (`SIDEBAR_UNREAD`),
+  which the pill shows. The pill fades once the pointer goes still, unless it
+  has messages to show.
+- **Fullscreen video** collapses the panel by itself and restores it when
+  fullscreen ends. A fullscreen element cannot be fitted beside the panel - the
+  browser's own stylesheet sizes it to the screen with `!important` - so the
+  alternative is the panel sitting on top of the picture and the player's
+  controls. Asking for the panel during fullscreen (pill or shortcut) overlays it.
+- **`Alt+Shift+S`** (the `toggle-sidebar` command, rebindable at
+  `chrome://extensions/shortcuts`) hides and shows the panel on the tab that
+  holds it, and docks the room anywhere else.
+- **Leaving from the panel** is passed on by the sidebar script itself
+  (`FORGET_ROOM` on its own port). The frame is destroyed by the same click, and
+  what it says through its bridge on the way out is not reliably delivered.
+- **The frame is never rebuilt for the same seat** (origin + room + user). A
+  re-dock request for a panel that is already up - the worker sends one whenever
+  Chrome recycles it - must be a no-op, or the call drops.
+- **An extension reload** orphans the content scripts in open tabs. The sidebar
+  script notices and shows a "reload this page" chip on pages that have a room.
+
+The toolbar badge mirrors the chain: `ON` while a room is driving a video, `...`
+while a room is open with no video attached, empty otherwise.
+
 ## Layout
 
 - `src/messages.ts` - message protocol (mirrored by `../src/services/extensionBridge.ts`)
@@ -87,7 +114,7 @@ How it fits together:
 - `src/adapters/` - one `PlatformAdapter` per streaming platform (YouTube, Netflix, Prime Video)
 - `src/netflix-page.ts` - MAIN-world script on Netflix: drives playback via Netflix's player API
   (driving the element directly stalls its player, or gets reverted by it)
-- `src/popup.ts` + `public/popup.html` - read-only status popup
+- `src/popup.ts` + `public/popup.html` - status popup (live while open), plus "Open sidebar"
 
 ## Adding a platform
 

@@ -34,7 +34,21 @@ import React, {
   useSyncExternalStore,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { AlertCircle, FileVideo, Play, Settings, Check, ChevronLeft, X } from 'lucide-react';
+import {
+  AlertCircle,
+  AudioLines,
+  Captions,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  FileVideo,
+  Gauge,
+  Keyboard,
+  Layers,
+  Play,
+  Plus,
+  X,
+} from 'lucide-react';
 import { useRoom } from '@/context/RoomContext';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
 import {
@@ -50,9 +64,11 @@ import {
   subtitlesToVtt,
   SUBTITLE_EXTENSIONS,
 } from '@/services/localMedia';
-import { formatRate, streamIdFor } from '@/services/fileShare';
+import { formatRate, offeredStreams, streamIdFor } from '@/services/fileShare';
 import type { LocalMediaFile } from '@/types/room';
 import { ReceivePanel, ShareStrip, StreamReadout } from './FileStreamPanels';
+import PlayerChrome, { SEEK_STEP, SPEED_STEPS, type ChromeMenuPage } from './PlayerChrome';
+import { PlayerHeader, SourceActions } from './PlayerFrame';
 
 /** Position poll / local report cadence. Matches the other players. */
 const TICK_MS = 1000;
@@ -77,13 +93,22 @@ const CORRECT_COOLDOWN_MS = 3000;
 /** Rate ceiling while catching up, as a multiple of normal. 5% is inaudible. */
 const MAX_NUDGE = 0.05;
 
-const SPEEDS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
+const SPEEDS = SPEED_STEPS;
 
 /** Prefix of the platform label a local file puts on the room. See setInPageLocal. */
 const LOCAL_PLATFORM_PREFIX = 'Local file - ';
 
 type EchoKind = 'play' | 'pause' | 'seek';
-type MenuPage = 'root' | 'quality' | 'speed' | 'audio' | 'subtitles';
+type MenuPage = 'root' | 'quality' | 'speed' | 'audio' | 'subtitles' | 'keys';
+
+/** One entry on the Quality page, whoever is looking at it. */
+interface QualityChoice {
+  id: string;
+  label: string;
+  hint?: string;
+  selected: boolean;
+  onPick: () => void;
+}
 
 /** A subtitle file the viewer attached. Like the video, it never leaves the machine. */
 interface SubtitleFile {
@@ -127,7 +152,12 @@ function subtitleTracks(el: HTMLVideoElement): TextTrack[] {
 /** One id per track, shared by the listing and the switcher so they always agree. */
 const trackId = (track: TextTrack, index: number) => track.id || `embedded-${index}`;
 
-export default function LocalFilePlayer() {
+interface LocalFilePlayerProps {
+  /** Switch this player to the other source: a YouTube link. */
+  onUseYouTube?: () => void;
+}
+
+export default function LocalFilePlayer({ onUseYouTube }: LocalFilePlayerProps = {}) {
   const {
     amHost,
     hostVideo,
@@ -159,6 +189,7 @@ export default function LocalFilePlayer() {
   const videoRef = useRef<HTMLVideoElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
   const gearRef = useRef<HTMLButtonElement>(null);
+  const controlsRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const subtitleInputRef = useRef<HTMLInputElement>(null);
 
@@ -285,10 +316,6 @@ export default function LocalFilePlayer() {
     return buildQualityOptions(files.filter((f) => f.videoId === active.videoId));
   }, [files, active]);
 
-  // A menu with one entry implies a choice that does not exist - see the
-  // PROJECT_RULES line about avoiding unnecessary features.
-  const showQuality = qualityOptions.length > 1;
-
   // ─── Duration mismatch against the room ────────────────────────────────────
   // The failure this catches is the nastiest one in the whole feature: two rips
   // of the same episode with different intro cards stay in sync for a minute
@@ -346,25 +373,40 @@ export default function LocalFilePlayer() {
   // Whoever hosts with a file on this device offers it to the room. Kept up by
   // someone who has since handed the host role on, too - the room is still
   // watching their file, and taking it away would stop the film for everyone.
+  // And taken up by anyone holding the room's file while nobody else is
+  // sending it: the host who left and came back as a viewer, say. Everyone
+  // still mid-stream then carries on from them instead of being stranded.
+  const sharedOffer = share.offer;
   useEffect(() => {
     const file = active?.file;
     if (!active || !file) return;
-    const alreadySending = fileShare.getSnapshot().outgoing?.offer.streamId === streamIdFor(file);
-    if (!amHost && !alreadySending) return;
-    fileShare.seed(file, {
-      videoId: active.videoId,
-      title: active.title,
-      duration: active.duration,
-      width: active.width,
-      height: active.height,
+    const snap = fileShare.getSnapshot();
+    const alreadySending = snap.outgoing?.offer.streamId === streamIdFor(file);
+    const roomIsOnIt = hostIsLocal && active.videoId === hostId;
+    const someoneElseSending =
+      sharedOffer !== null && !sharedOffer.away && sharedOffer.videoId === active.videoId;
+    if (!amHost && !alreadySending && !(roomIsOnIt && !someoneElseSending)) return;
+    const meta = (f: LocalMediaFile) => ({
+      videoId: f.videoId,
+      title: f.title,
+      duration: f.duration,
+      width: f.width,
+      height: f.height,
     });
-  }, [active, amHost, fileShare]);
+    // Every other copy of this title that is loaded goes on offer beside it,
+    // so each viewer can choose the one their connection can keep up with.
+    const others = files
+      .filter((f) => f.file && f.videoId === active.videoId && f.objectUrl !== active.objectUrl)
+      .map((f) => ({ file: f.file as File, meta: meta(f) }));
+    fileShare.seed(file, meta(active), others);
+  }, [active, files, amHost, fileShare, hostIsLocal, hostId, sharedOffer]);
 
-  // Closing the player ends the offer and pauses any transfer in progress.
-  // What has already arrived is kept, so reopening the player picks it up.
+  // Closing the player is not the room leaving the film. An offer keeps going
+  // out - the room is still watching it, and the File stays readable without
+  // this component - until the room moves to something else (RoomContext ends
+  // it then). Receiving pauses; what has arrived is kept for reopening.
   useEffect(
     () => () => {
-      fileShare.stopSeeding();
       fileShare.setReceiving(false);
       fileShare.reportStalled(false);
     },
@@ -382,7 +424,21 @@ export default function LocalFilePlayer() {
     (!incoming || incoming.offer.from === share.offer.from)
       ? share.offer
       : null;
-  const offerStreamId = offer?.streamId ?? null;
+  // Which of the copies on offer this viewer receives. Their own pick while it
+  // is still on offer; failing that, whatever is already arriving (so the host
+  // changing what *they* watch does not restart everyone's download); failing
+  // that, the host's own.
+  const [preferredStream, setPreferredStream] = useState<string | null>(null);
+  const streamsOnOffer = useMemo(() => (offer ? offeredStreams(offer) : []), [offer]);
+  const arrivingId = incoming?.offer.streamId ?? null;
+  const offerStreamId = offer
+    ? ((preferredStream && streamsOnOffer.some((x) => x.streamId === preferredStream)
+        ? preferredStream
+        : arrivingId && streamsOnOffer.some((x) => x.streamId === arrivingId)
+          ? arrivingId
+          : offer.streamId) ?? null)
+    : null;
+  const offerTitleId = offer?.videoId ?? null;
 
   // Ask what is on offer. A host announces when it starts, but that is no use
   // to someone who walked in afterwards.
@@ -404,14 +460,17 @@ export default function LocalFilePlayer() {
   }, [amHost, offerStreamId, hostIsLocal, fileShare]);
 
   // A different file is a fresh choice between streaming it and owning it.
+  // Keyed on the title, not the stream: switching between copies of the same
+  // film is not a different film.
   const lastOfferId = useRef<string | null>(null);
   useEffect(() => {
     const previous = lastOfferId.current;
-    lastOfferId.current = offerStreamId;
-    if (previous !== null && offerStreamId !== null && previous !== offerStreamId) {
+    lastOfferId.current = offerTitleId;
+    if (previous !== null && offerTitleId !== null && previous !== offerTitleId) {
       setOwnCopy(false);
+      setPreferredStream(null);
     }
-  }, [offerStreamId]);
+  }, [offerTitleId]);
 
   // Start receiving without being asked. The head start is collected from
   // where the room is now, so someone joining an hour in does not sit through
@@ -465,7 +524,7 @@ export default function LocalFilePlayer() {
   }, [fileShare, resetPlayer]);
 
   // ─── Accept a picked file ──────────────────────────────────────────────────
-  const acceptFiles = useCallback(async (picked: FileList | null) => {
+  const acceptFiles = useCallback(async (picked: FileList | File[] | null) => {
     if (!picked?.length) return;
     setPickError(null);
     setProbing(true);
@@ -522,6 +581,21 @@ export default function LocalFilePlayer() {
       setProbing(false);
     }
   }, []);
+
+  // ─── Reopening: pick up the file still on offer ────────────────────────────
+  // The player was closed (or flipped to the YouTube source and back) while
+  // the room kept watching a file from this device. The offer outlived the
+  // player, and so did the File, so it is simply opened again - nobody should
+  // have to find the same file twice in one sitting.
+  const restored = useRef(false);
+  useEffect(() => {
+    if (restored.current || active || files.length) return;
+    restored.current = true;
+    const seeded = fileShare.seededFiles();
+    if (!seeded.length) return;
+    if (hostId !== null && seeded[0].meta.videoId !== hostId) return;
+    void acceptFiles(seeded.map((s) => s.file));
+  }, [active, files.length, fileShare, hostId, acceptFiles]);
 
   // ─── Subtitles ─────────────────────────────────────────────────────────────
   // Browsers expose almost no embedded subtitle streams to the page (Chrome
@@ -924,11 +998,33 @@ export default function LocalFilePlayer() {
     setMenu(null);
   }, []);
 
-  const toggleFullscreen = useCallback(() => {
-    const box = wrapRef.current;
-    if (!box) return;
-    if (document.fullscreenElement) void document.exitFullscreen();
-    else void box.requestFullscreen?.().catch(() => {});
+  // ─── Subtitles on/off from the bar ─────────────────────────────────────────
+  // Off remembers what was on, so the button is a real toggle. With nothing
+  // to show yet, it is the way to load a file.
+  const lastText = useRef<string | null>(null);
+  const captionsOn = textTracks.some((t) => t.id === activeText);
+  const toggleCaptions = useCallback(() => {
+    if (!textTracks.length) {
+      subtitleInputRef.current?.click();
+      return;
+    }
+    setActiveText((current) => {
+      if (current && textTracks.some((t) => t.id === current)) {
+        lastText.current = current;
+        return null;
+      }
+      const again = lastText.current;
+      return again && textTracks.some((t) => t.id === again) ? again : textTracks[0].id;
+    });
+  }, [textTracks]);
+
+  /**
+   * The gear opens the menu at its root; "1080p" and "1×" on the bar open it
+   * straight at their own page. Pressing the same one again closes it.
+   */
+  const openMenu = useCallback((page?: ChromeMenuPage) => {
+    const target: MenuPage = page ?? 'root';
+    setMenu((open) => (open === target || (open && !page) ? null : target));
   }, []);
 
   const closeMenu = useCallback(() => setMenu(null), []);
@@ -971,24 +1067,78 @@ export default function LocalFilePlayer() {
     </p>
   );
 
+  /** Take the room off this file for everyone. Host only. */
+  const removeVideo = useCallback(() => {
+    fileShare.stopSeeding();
+    // In the same batch as the player letting go, so the room is off the file
+    // before anything could re-declare it.
+    if (amHostRef.current) clearRoomVideo();
+    resetPlayer();
+  }, [fileShare, clearRoomVideo, resetPlayer]);
+
+  const selectAudio = useCallback((id: string) => {
+    const el = videoRef.current as
+      (HTMLVideoElement & { audioTracks?: ArrayLike<{ id: string; enabled: boolean }> }) | null;
+    const list = el?.audioTracks;
+    if (!list) return;
+    Array.from(list).forEach((t, i) => {
+      t.enabled = (t.id || String(i)) === id;
+    });
+    setActiveAudio(id);
+  }, []);
+
   if (!active && incoming && !ownCopy) {
     return <ReceivePanel incoming={incoming} onOwnCopy={playOwnCopy} />;
   }
 
   if (!active) {
+    // The host flipped this player to files while the room is on a YouTube
+    // video. Nothing has changed for anyone yet; say so, and what will.
+    const roomOnYouTube = amHost && hostId !== null && !hostIsLocal;
     return (
-      <div className="px-4 sm:px-5 pt-2">
+      <div className="relative px-4 sm:px-5 pt-2">
         {filePicker}
         <div className="rounded-xl border border-border bg-card p-4">
+          {roomOnYouTube && (
+            <div className="mb-3 px-3 py-2 rounded-lg border border-[var(--status-warning)]/40 bg-[var(--status-warning)]/5">
+              <p className="text-[11px] leading-snug text-muted-foreground">
+                <span className="font-semibold text-foreground">
+                  The room is still playing a YouTube video.
+                </span>{' '}
+                Picking a file here replaces it for everyone.
+              </p>
+              <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1">
+                {onUseYouTube && (
+                  <button
+                    type="button"
+                    onClick={onUseYouTube}
+                    className="text-[11px] font-semibold text-primary hover:underline underline-offset-2"
+                  >
+                    Back to YouTube
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={clearRoomVideo}
+                  className="text-[11px] text-muted-foreground hover:text-foreground transition-colors"
+                >
+                  Stop it for everyone
+                </button>
+              </div>
+            </div>
+          )}
+
           <p className="text-xs text-muted-foreground mb-3">
             {needsFile
               ? amHost
                 ? `The room is still playing ${hostTitle ? `"${hostTitle}"` : 'your file'}. Pick it again to pick up where everyone is - nothing is downloaded, your file stays on this device.`
                 : offer
-                  ? `The host is streaming ${hostTitle ? `"${hostTitle}"` : 'a file'} to the room. Pick your own copy of it to play that instead - useful on a slow connection.`
+                  ? offer.away
+                    ? `${offer.fromName || 'The host'} left while streaming ${hostTitle ? `"${hostTitle}"` : 'a file'}. It carries on as soon as they're back - or pick your own copy to watch right away.`
+                    : `The host is streaming ${hostTitle ? `"${hostTitle}"` : 'a file'} to the room. Pick your own copy of it to play that instead - useful on a slow connection.`
                   : `The host is playing ${hostTitle ? `"${hostTitle}"` : 'a file'} from their device. It starts streaming to you as soon as their player is open - or pick your own copy to watch right away.`
               : hostOnYouTube
-                ? 'The host is playing a YouTube video. Switch to "YouTube link" above to watch along, or pick a file of your own here.'
+                ? 'The host is playing a YouTube video. Switch to the YouTube player to watch along, or pick a file of your own here.'
                 : amHost
                   ? 'Pick a video file from this device. It streams straight from your browser to everyone in the room as you watch - nobody else needs the file, and nothing is uploaded to a server.'
                   : 'Pick a video file from this device to play here. When the host picks one, it streams to you automatically.'}
@@ -1016,6 +1166,21 @@ export default function LocalFilePlayer() {
             </button>
           )}
 
+          {onUseYouTube && (hostOnYouTube || (amHost && !roomOnYouTube && !needsFile)) && (
+            <p className="mt-3 text-[11px] text-muted-foreground">
+              {hostOnYouTube ? 'Or ' : 'Or '}
+              <button
+                type="button"
+                onClick={onUseYouTube}
+                className="font-semibold text-foreground hover:text-primary transition-colors underline underline-offset-2 decoration-border"
+              >
+                {hostOnYouTube
+                  ? 'watch the YouTube video with them'
+                  : 'paste a YouTube link instead'}
+              </button>
+            </p>
+          )}
+
           <p className="mt-3 text-[10px] leading-snug text-muted-foreground">
             Plays at the file&rsquo;s full original quality - 4K included. Most files work, .mkv and
             .mp4 alike; if yours can&rsquo;t be opened you&rsquo;ll get the one-line fix.
@@ -1030,214 +1195,344 @@ export default function LocalFilePlayer() {
   const resolution = active.height ? qualityLabel(active.height) : null;
   const rate = bitrateMbps(active.size, active.duration);
 
-  return (
-    <div className="px-4 sm:px-5 pt-2 shrink-0">
-      <div
-        ref={wrapRef}
-        className="relative rounded-xl overflow-hidden border border-border bg-black aspect-video"
-      >
-        <video
-          ref={videoRef}
-          key={active.objectUrl}
-          src={active.objectUrl}
-          // `controls` gives us the platform's own scrubber, volume and
-          // fullscreen - including the native full-screen controls on iOS,
-          // which is the only reliable way to get them on a phone.
-          controls
-          playsInline
-          preload="metadata"
-          className="absolute inset-0 w-full h-full bg-black"
-          onPlay={onPlay}
-          onPause={onPause}
-          onSeeked={onSeeked}
-          onLoadedMetadata={onLoadedMetadata}
-          onRateChange={(e) => {
-            // A rate the user set through the native menu should stick and be
-            // broadcast; one we set (drift nudge, a remote speed change) should
-            // not. `nudging` and the speed ref are what tell them apart.
-            const el = e.currentTarget;
-            if (el !== videoRef.current || nudging.current) return;
-            if (Math.abs(el.playbackRate - speedRef.current) > 0.01) applySpeed(el.playbackRate);
-          }}
-          onWaiting={(e) => {
-            if (e.currentTarget !== videoRef.current || !activeIsStream) return;
-            setStreamBuffering(true);
-            fileShare.reportStalled(true);
-          }}
-          onPlaying={(e) => {
-            if (e.currentTarget !== videoRef.current) return;
-            streamRetries.current = 0;
-            setStreamBuffering(false);
-            fileShare.reportStalled(false);
-          }}
-          onCanPlay={(e) => {
-            if (e.currentTarget !== videoRef.current) return;
-            setStreamBuffering(false);
-            fileShare.reportStalled(false);
-          }}
-          onError={(e) => {
-            const el = e.currentTarget;
-            if (el !== videoRef.current) return;
-            const code = el.error?.code;
-            // A stream read can be cut short without anything being wrong with
-            // the file - the browser restarted the worker serving it, say. The
-            // bytes are still here, so the element is simply pointed at them
-            // again, a few times, before this is called a failure.
-            if (
-              activeIsStream &&
-              (code === MediaError.MEDIA_ERR_NETWORK ||
-                code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED) &&
-              streamRetries.current < 3
-            ) {
-              streamRetries.current += 1;
-              pendingSeed.current = {
-                time: el.currentTime || playbackRef.current.currentTime,
-                play: playbackRef.current.playing,
-              };
-              window.setTimeout(() => {
-                if (videoRef.current === el) el.load();
-              }, 600 * streamRetries.current);
-              return;
-            }
-            setError(
-              activeIsStream
-                ? code === MediaError.MEDIA_ERR_NETWORK
-                  ? 'The stream from the host was interrupted and could not be picked up again. Reload the page to restart it, or play your own copy of the file.'
-                  : `This browser cannot play the file the host is streaming (${active.fileName}). It most likely uses a codec this device has no support for, such as HEVC/H.265. Try another browser, or ask the host to convert it to H.264.`
-                : describeMediaError(el, active.fileName)
-            );
-          }}
-        >
-          {subtitles.map((sub) => (
-            <track key={sub.id} id={sub.id} kind="subtitles" src={sub.url} label={sub.label} />
-          ))}
-        </video>
+  // ─── What the Quality page offers, and to whom ─────────────────────────────
+  // On a stream it is the copies the host has put on offer; on a file from
+  // this device, the copies loaded here. Either way the list is real: every
+  // entry is a different file, never the same one scaled down.
+  const qualityChoices: QualityChoice[] = activeIsStream
+    ? [...streamsOnOffer]
+        .sort((a, b) => b.height - a.height || b.size - a.size)
+        .map((option) => {
+          const mbps = bitrateMbps(option.size, option.duration);
+          return {
+            id: option.streamId,
+            label: option.height ? qualityLabel(option.height) : 'Original',
+            hint: [mbps > 0 ? `${mbps.toFixed(1)} Mbps` : '', formatSize(option.size)]
+              .filter(Boolean)
+              .join(' · '),
+            selected: option.streamId === arrivingId,
+            onPick: () => {
+              setMenu(null);
+              if (option.streamId !== arrivingId) setPreferredStream(option.streamId);
+            },
+          };
+        })
+    : qualityOptions.map((option) => ({
+        id: option.file.objectUrl,
+        label: option.label,
+        hint: [
+          option.bitrateMbps > 0 ? `${option.bitrateMbps.toFixed(1)} Mbps` : '',
+          formatSize(option.file.size),
+        ]
+          .filter(Boolean)
+          .join(' · '),
+        selected: option.file.objectUrl === active.objectUrl,
+        onPick: () => switchQuality(option.file),
+      }));
+  const qualityNote = activeIsStream
+    ? qualityChoices.length > 1
+      ? 'Each is a separate copy the host has loaded. A smaller one starts sooner and keeps up on a slow connection.'
+      : 'The host is sending one quality. When they add another copy of this video, it appears here for you to choose.'
+    : qualityChoices.length > 1
+      ? amHost
+        ? 'Everyone in the room can pick any of these for themselves.'
+        : 'These are the copies loaded on this device.'
+      : amHost
+        ? 'Nothing is re-encoded, so a quality is a file. Add a smaller copy of this video and everyone in the room can choose it.'
+        : 'Add another copy of this video at a different resolution to switch between them.';
 
-        {error && (
-          <div
-            role="alert"
-            className="absolute inset-0 flex flex-col items-center justify-center gap-2 p-4 sm:p-6 text-center bg-card overflow-y-auto"
+  // ─── The stream, in words ──────────────────────────────────────────────────
+  const hostName = incoming?.offer.fromName || 'The host';
+  const hostAway = activeIsStream && incoming?.host === 'away' && incoming.phase !== 'complete';
+  // Roughly how long the run of video already here lasts, from the file's
+  // average bitrate. Enough to say "you have a few minutes", which is the
+  // only thing a viewer of a vanished host wants to know.
+  const bufferedSeconds =
+    incoming && active.duration > 0 && active.size > 0
+      ? Math.floor(incoming.ahead / (active.size / active.duration))
+      : 0;
+  const bufferedText =
+    bufferedSeconds >= 60
+      ? `${Math.floor(bufferedSeconds / 60)} min`
+      : bufferedSeconds > 0
+        ? `${bufferedSeconds}s`
+        : '';
+  const barStatus: string | undefined =
+    activeIsStream && incoming && incoming.phase !== 'complete'
+      ? hostAway
+        ? `${hostName} disconnected${bufferedText ? ` · ${bufferedText} left` : ''}`
+        : streamBuffering
+          ? incoming.connected || incoming.peers > 0
+            ? `Buffering${formatRate(incoming.rate) ? ` · ${formatRate(incoming.rate)}` : ''}`
+            : 'Reconnecting to the host…'
+          : undefined
+      : undefined;
+
+  return (
+    // `relative` is load-bearing: the hidden file inputs at the bottom are
+    // position:absolute (sr-only), and without a positioned ancestor they were
+    // placed against the page itself - below the player, past the bottom of the
+    // viewport, outside every overflow clip on the way up. That made the whole
+    // document scrollable, and picking a file scrolled the room off screen.
+    <div className="relative px-4 sm:px-5 pt-2 shrink-0">
+      <div className="player-card">
+        <PlayerHeader
+          icon={<FileVideo size={17} />}
+          title={active.title || active.fileName}
+          titleText={active.fileName}
+          duration={active.duration}
+          choices={audioTracks.length > 1 ? audioTracks : undefined}
+          activeChoice={activeAudio}
+          onChoice={selectAudio}
+          choicesLabel="Audio language"
+          extra={
+            activeIsStream && incoming ? (
+              <span
+                className={`hidden sm:inline-flex shrink-0 items-center gap-1.5 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                  hostAway
+                    ? 'bg-[var(--status-warning)]/10 text-[var(--status-warning)]'
+                    : 'bg-muted text-muted-foreground'
+                }`}
+              >
+                <span
+                  aria-hidden
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    hostAway
+                      ? 'bg-[var(--status-warning)]'
+                      : incoming.connected
+                        ? 'bg-primary'
+                        : 'bg-muted-foreground'
+                  }`}
+                />
+                {hostAway ? 'Host away' : 'Streaming'}
+                {incoming.peers > 0 &&
+                  ` · ${incoming.peers + (incoming.connected ? 1 : 0)} sources`}
+              </span>
+            ) : resolution ? (
+              <span className="hidden sm:inline-flex shrink-0 rounded-full bg-muted px-2 py-0.5 text-[10px] font-semibold text-muted-foreground">
+                {resolution}
+              </span>
+            ) : null
+          }
+          onClose={amHost ? removeVideo : activeIsStream ? undefined : resetPlayer}
+          closeLabel={amHost ? 'Remove video for everyone' : 'Close this file'}
+        />
+
+        <div ref={wrapRef} data-player-shell className="relative flex flex-col bg-black">
+          <PlayerChrome
+            videoRef={videoRef}
+            wrapRef={wrapRef}
+            sourceKey={active.objectUrl}
+            suspended={Boolean(error) || needsGesture}
+            arrivalMap={activeIsStream && incoming ? incoming.map : null}
+            starved={activeIsStream && streamBuffering}
+            speed={speed}
+            onSpeed={applySpeed}
+            captionsOn={captionsOn}
+            hasCaptions={textTracks.length > 0}
+            onToggleCaptions={toggleCaptions}
+            qualityText={(qualityChoices.find((q) => q.selected)?.label ?? resolution) || null}
+            menuOpen={menu !== null}
+            onOpenMenu={openMenu}
+            gearRef={gearRef}
+            controlsRef={controlsRef}
+            status={barStatus}
+            menu={
+              menu && (
+                <SettingsMenu
+                  page={menu}
+                  setPage={setMenu}
+                  onClose={closeMenu}
+                  anchorRef={gearRef}
+                  controlsRef={controlsRef}
+                  file={active}
+                  resolution={resolution}
+                  bitrate={rate}
+                  qualityChoices={qualityChoices}
+                  qualityNote={qualityNote}
+                  onAddQuality={
+                    activeIsStream
+                      ? undefined
+                      : () => {
+                          setMenu(null);
+                          fileInputRef.current?.click();
+                        }
+                  }
+                  speed={speed}
+                  onSpeed={applySpeed}
+                  audioTracks={audioTracks}
+                  activeAudio={activeAudio}
+                  onAudio={selectAudio}
+                  textTracks={textTracks}
+                  activeText={activeText}
+                  onText={(id) => setActiveText(id)}
+                  onLoadSubtitles={() => {
+                    setMenu(null);
+                    subtitleInputRef.current?.click();
+                  }}
+                  compact={compactMenu}
+                  portalTarget={wrapRef}
+                />
+              )
+            }
           >
-            <AlertCircle size={20} className="text-[var(--status-error)] shrink-0" />
-            <p className="text-[11px] sm:text-xs text-muted-foreground max-w-md break-words select-text">
-              {error}
-            </p>
-            <button
-              type="button"
-              onClick={() => {
-                if (activeIsStream) {
-                  playOwnCopy();
+            <video
+              ref={videoRef}
+              key={active.objectUrl}
+              src={active.objectUrl}
+              // No `controls`: PlayerChrome draws them, the same in every browser.
+              // (An iPhone still gets the system's own once it is full screen -
+              // that is the only full screen an iPhone has.)
+              playsInline
+              preload="metadata"
+              className="absolute inset-0 w-full h-full bg-black"
+              onPlay={onPlay}
+              onPause={onPause}
+              onSeeked={onSeeked}
+              onLoadedMetadata={onLoadedMetadata}
+              onRateChange={(e) => {
+                // A rate the user set through the native menu should stick and be
+                // broadcast; one we set (drift nudge, a remote speed change) should
+                // not. `nudging` and the speed ref are what tell them apart.
+                const el = e.currentTarget;
+                if (el !== videoRef.current || nudging.current) return;
+                if (Math.abs(el.playbackRate - speedRef.current) > 0.01)
+                  applySpeed(el.playbackRate);
+              }}
+              onWaiting={(e) => {
+                if (e.currentTarget !== videoRef.current || !activeIsStream) return;
+                setStreamBuffering(true);
+                fileShare.reportStalled(true);
+              }}
+              onPlaying={(e) => {
+                if (e.currentTarget !== videoRef.current) return;
+                streamRetries.current = 0;
+                setStreamBuffering(false);
+                fileShare.reportStalled(false);
+              }}
+              onCanPlay={(e) => {
+                if (e.currentTarget !== videoRef.current) return;
+                setStreamBuffering(false);
+                fileShare.reportStalled(false);
+              }}
+              onError={(e) => {
+                const el = e.currentTarget;
+                if (el !== videoRef.current) return;
+                const code = el.error?.code;
+                // A stream read can be cut short without anything being wrong with
+                // the file - the browser restarted the worker serving it, say. The
+                // bytes are still here, so the element is simply pointed at them
+                // again, a few times, before this is called a failure.
+                if (
+                  activeIsStream &&
+                  (code === MediaError.MEDIA_ERR_NETWORK ||
+                    code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED) &&
+                  streamRetries.current < 3
+                ) {
+                  streamRetries.current += 1;
+                  pendingSeed.current = {
+                    time: el.currentTime || playbackRef.current.currentTime,
+                    play: playbackRef.current.playing,
+                  };
+                  window.setTimeout(() => {
+                    if (videoRef.current === el) el.load();
+                  }, 600 * streamRetries.current);
                   return;
                 }
-                setError(null);
-                fileInputRef.current?.click();
+                setError(
+                  activeIsStream
+                    ? code === MediaError.MEDIA_ERR_NETWORK
+                      ? 'The stream from the host was interrupted and could not be picked up again. Reload the page to restart it, or play your own copy of the file.'
+                      : `This browser cannot play the file the host is streaming (${active.fileName}). It most likely uses a codec this device has no support for, such as HEVC/H.265. Try another browser, or ask the host to convert it to H.264.`
+                    : describeMediaError(el, active.fileName)
+                );
               }}
-              className="mt-1 text-xs text-primary underline"
             >
-              {activeIsStream ? 'Play my own copy instead' : 'Pick a different file'}
-            </button>
-          </div>
-        )}
+              {subtitles.map((sub) => (
+                <track key={sub.id} id={sub.id} kind="subtitles" src={sub.url} label={sub.label} />
+              ))}
+            </video>
 
-        {needsGesture && !error && (
-          <button
-            type="button"
-            onClick={() => {
-              setNeedsGesture(false);
-              const el = videoRef.current;
-              if (!el?.paused) return;
-              expect('play');
-              void el.play().catch(() => {
-                unexpect('play');
-                setNeedsGesture(true);
-              });
-            }}
-            className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/70 backdrop-blur-sm"
-          >
-            <Play size={28} className="text-primary" />
-            <span className="text-xs font-semibold">Tap to join playback</span>
-            <span className="text-[10px] text-muted-foreground px-6 text-center">
-              Your browser needs a tap before it will start the video
-            </span>
-          </button>
-        )}
-
-        {/* Ran out of received video. Said in words, with the speed, because a
-            bare spinner cannot tell "slow connection" from "broken". */}
-        {activeIsStream && streamBuffering && !error && !needsGesture && incoming && (
-          <p
-            role="status"
-            className="pointer-events-none absolute top-2 left-2 max-w-[calc(100%-4rem)] truncate px-2.5 py-1.5 rounded-lg bg-black/70 backdrop-blur-sm font-mono text-[10px] text-white tabular-nums"
-          >
-            {incoming.connected ? 'Buffering' : 'Reconnecting to the host'}
-            {formatRate(incoming.rate) && ` · ${formatRate(incoming.rate)}`}
-          </p>
-        )}
-
-        {/* Settings. Anchored inside the player box so it follows into
-            fullscreen, where a portal to document.body would be invisible. */}
-        {!error && (
-          <div className="absolute top-2 right-2">
-            <button
-              ref={gearRef}
-              type="button"
-              onClick={() => setMenu((open) => (open ? null : 'root'))}
-              aria-label="Playback settings"
-              aria-haspopup="menu"
-              aria-expanded={menu !== null}
-              className="h-9 w-9 inline-flex items-center justify-center rounded-lg bg-black/60 backdrop-blur-sm text-white hover:bg-black/80 transition-colors"
-            >
-              <Settings size={16} />
-            </button>
-
-            {menu && (
-              <SettingsMenu
-                page={menu}
-                setPage={setMenu}
-                onClose={closeMenu}
-                anchorRef={gearRef}
-                file={active}
-                resolution={resolution}
-                bitrate={rate}
-                showQuality={showQuality}
-                qualityOptions={qualityOptions}
-                onQuality={switchQuality}
-                speed={speed}
-                onSpeed={applySpeed}
-                audioTracks={audioTracks}
-                activeAudio={activeAudio}
-                onAudio={(id) => {
-                  const el = videoRef.current as HTMLVideoElement & {
-                    audioTracks?: ArrayLike<{ id: string; enabled: boolean }>;
-                  };
-                  const list = el?.audioTracks;
-                  if (!list) return;
-                  Array.from(list).forEach((t, i) => {
-                    t.enabled = (t.id || String(i)) === id;
-                  });
-                  setActiveAudio(id);
-                }}
-                textTracks={textTracks}
-                activeText={activeText}
-                onText={(id) => setActiveText(id)}
-                onLoadSubtitles={() => {
-                  setMenu(null);
-                  subtitleInputRef.current?.click();
-                }}
-                compact={compactMenu}
-                portalTarget={wrapRef}
-                onFullscreen={toggleFullscreen}
-                onPip={() => {
-                  const el = videoRef.current as HTMLVideoElement & {
-                    requestPictureInPicture?: () => Promise<unknown>;
-                  };
-                  if (document.pictureInPictureElement) void document.exitPictureInPicture();
-                  else void el?.requestPictureInPicture?.().catch(() => {});
-                }}
-              />
+            {error && (
+              <div
+                role="alert"
+                className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 p-4 sm:p-6 text-center bg-card overflow-y-auto"
+              >
+                <AlertCircle size={20} className="text-[var(--status-error)] shrink-0" />
+                <p className="text-[11px] sm:text-xs text-muted-foreground max-w-md break-words select-text">
+                  {error}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (activeIsStream) {
+                      playOwnCopy();
+                      return;
+                    }
+                    setError(null);
+                    fileInputRef.current?.click();
+                  }}
+                  className="mt-1 text-xs text-primary underline"
+                >
+                  {activeIsStream ? 'Play my own copy instead' : 'Pick a different file'}
+                </button>
+              </div>
             )}
-          </div>
-        )}
+
+            {needsGesture && !error && (
+              <button
+                type="button"
+                onClick={() => {
+                  setNeedsGesture(false);
+                  const el = videoRef.current;
+                  if (!el?.paused) return;
+                  expect('play');
+                  void el.play().catch(() => {
+                    unexpect('play');
+                    setNeedsGesture(true);
+                  });
+                }}
+                className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 bg-black/70 backdrop-blur-sm"
+              >
+                <Play size={28} className="text-primary" />
+                <span className="text-xs font-semibold">Tap to join playback</span>
+                <span className="text-[10px] text-muted-foreground px-6 text-center">
+                  Your browser needs a tap before it will start the video
+                </span>
+              </button>
+            )}
+
+            {/* The host is gone and the picture has caught up with what they
+                sent. Said plainly, with what is being done about it, because
+                a spinner that never stops reads as "broken". */}
+            {hostAway && streamBuffering && !error && !needsGesture && incoming && (
+              <div
+                role="status"
+                className="absolute inset-0 z-20 flex items-center justify-center p-4 bg-black/60 backdrop-blur-[2px]"
+              >
+                <div className="max-w-sm rounded-xl border border-white/10 bg-[#0e1526]/95 px-4 py-3.5 text-center shadow-xl">
+                  <p className="text-sm font-semibold text-white">
+                    Waiting for {hostName} to come back
+                  </p>
+                  <p className="mt-1 text-[11px] leading-snug text-white/70">
+                    Everything that already arrived is kept, and the film carries on from here the
+                    moment they&rsquo;re back.
+                    {incoming.peers > 0
+                      ? ` Meanwhile ${incoming.peers === 1 ? 'another viewer is' : `${incoming.peers} other viewers are`} filling in what they have.`
+                      : ''}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={playOwnCopy}
+                    className="mt-2.5 text-xs font-semibold text-primary hover:underline underline-offset-2"
+                  >
+                    Play my own copy instead
+                  </button>
+                </div>
+              </div>
+            )}
+          </PlayerChrome>
+        </div>
       </div>
 
       {/* Not the same title as the host's - every event is being ignored. Said
@@ -1246,14 +1541,23 @@ export default function LocalFilePlayer() {
       {hostOnYouTube && (
         <div
           role="status"
-          className="mt-2 px-3 py-2 rounded-lg border border-[var(--status-warning)]/40 bg-[var(--status-warning)]/5"
+          className="mt-2 px-3 py-2 rounded-lg border border-[var(--status-warning)]/40 bg-[var(--status-warning)]/5 flex flex-wrap items-center gap-x-3 gap-y-1.5"
         >
-          <p className="text-[11px] leading-snug text-muted-foreground">
+          <p className="flex-1 min-w-[12rem] text-[11px] leading-snug text-muted-foreground">
             <span className="font-semibold text-foreground">
               The host is playing a YouTube video, not a file.
             </span>{' '}
-            Switch to &ldquo;YouTube link&rdquo; above to watch along with them.
+            Switch to the YouTube player to watch along with them.
           </p>
+          {onUseYouTube && (
+            <button
+              type="button"
+              onClick={onUseYouTube}
+              className="shrink-0 text-xs font-semibold text-primary hover:underline"
+            >
+              Watch with them
+            </button>
+          )}
         </div>
       )}
 
@@ -1297,33 +1601,22 @@ export default function LocalFilePlayer() {
         </div>
       )}
 
-      {/* File readout + controls. Wraps on narrow screens rather than
-          overflowing, which is what makes this usable on a phone. */}
-      <div className="flex items-center justify-between flex-wrap gap-x-3 gap-y-1 mt-2">
-        <p className="text-[11px] text-muted-foreground min-w-0 flex items-center gap-1.5">
-          <FileVideo size={11} className="shrink-0" />
-          <span className="truncate max-w-[16rem] sm:max-w-sm" title={active.fileName}>
-            {active.fileName}
-          </span>
-          {resolution && (
-            <span className="shrink-0 text-muted-foreground/70">
-              · {resolution}
-              {rate > 0 && ` · ${rate.toFixed(1)} Mbps`}
-            </span>
-          )}
-        </p>
-
-        <div className="flex items-center gap-3 shrink-0">
-          {!activeIsStream && (
-            <button
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
-              disabled={probing}
-              className="text-xs text-muted-foreground hover:text-foreground transition-colors disabled:opacity-60"
-            >
-              {probing ? 'Reading file…' : showQuality ? 'Add file' : 'Add quality'}
-            </button>
-          )}
+      {/* Room actions. The host can put a YouTube link on instead - the file
+          keeps playing for the room until it is loaded - or take the video
+          off altogether. */}
+      {amHost ? (
+        <SourceActions
+          hint={
+            !playbackState.playing && !error ? (
+              <span className="text-primary">Press play to start it for everyone</span>
+            ) : null
+          }
+          switchLabel="Play a YouTube link instead"
+          onSwitch={() => onUseYouTube?.()}
+          onRemove={removeVideo}
+        />
+      ) : (
+        <div className="flex items-center justify-end gap-3 mt-2">
           <button
             type="button"
             onClick={() => {
@@ -1331,18 +1624,14 @@ export default function LocalFilePlayer() {
                 playOwnCopy();
                 return;
               }
-              fileShare.stopSeeding();
-              // In the same batch as the player letting go, so the room is
-              // off the file before anything could re-declare it.
-              if (amHost) clearRoomVideo();
               resetPlayer();
             }}
             className="text-xs text-muted-foreground hover:text-foreground transition-colors"
           >
-            {activeIsStream ? 'Play my own copy' : 'Change video'}
+            {activeIsStream ? 'Play my own copy' : 'Change file'}
           </button>
         </div>
-      </div>
+      )}
 
       {activeIsStream && incoming && (
         <StreamReadout
@@ -1360,10 +1649,6 @@ export default function LocalFilePlayer() {
       )}
 
       {pickErrorLine}
-
-      {amHost && !playbackState.playing && !error && (
-        <p className="mt-1 text-xs text-primary">Press play to start it for everyone</p>
-      )}
 
       {filePicker}
       <input
@@ -1390,12 +1675,16 @@ interface SettingsMenuProps {
   onClose: () => void;
   /** The gear. Clicks on it are its own toggle, not an "outside" click. */
   anchorRef: React.RefObject<HTMLButtonElement | null>;
+  /** The control bar. Its quality and speed buttons open pages of this menu. */
+  controlsRef: React.RefObject<HTMLDivElement | null>;
   file: LocalMediaFile;
   resolution: string | null;
   bitrate: number;
-  showQuality: boolean;
-  qualityOptions: ReturnType<typeof buildQualityOptions>;
-  onQuality: (file: LocalMediaFile) => void;
+  qualityChoices: QualityChoice[];
+  /** One or two lines under the list saying where these qualities come from. */
+  qualityNote: string;
+  /** Load another copy. Absent on a stream, where the copies are the host's. */
+  onAddQuality?: () => void;
   speed: number;
   onSpeed: (speed: number) => void;
   audioTracks: { id: string; label: string }[];
@@ -1406,8 +1695,6 @@ interface SettingsMenuProps {
   /** null turns subtitles off. */
   onText: (id: string | null) => void;
   onLoadSubtitles: () => void;
-  onFullscreen: () => void;
-  onPip: () => void;
   /** Render as a bottom sheet instead of an anchored popover (phones). */
   compact: boolean;
   /** The player box, which is what is in fullscreen when anything is. */
@@ -1428,12 +1715,13 @@ function SettingsMenu({
   setPage,
   onClose,
   anchorRef,
+  controlsRef,
   file,
   resolution,
   bitrate,
-  showQuality,
-  qualityOptions,
-  onQuality,
+  qualityChoices,
+  qualityNote,
+  onAddQuality,
   speed,
   onSpeed,
   audioTracks,
@@ -1443,8 +1731,6 @@ function SettingsMenu({
   activeText,
   onText,
   onLoadSubtitles,
-  onFullscreen,
-  onPip,
   compact,
   portalTarget,
 }: SettingsMenuProps) {
@@ -1463,7 +1749,13 @@ function SettingsMenu({
       // The gear toggles on click. Closing here on its mousedown as well made
       // the click that followed reopen the menu, so it could never be shut
       // from the button that opened it.
-      if (ref.current?.contains(target) || anchorRef.current?.contains(target)) return;
+      if (
+        ref.current?.contains(target) ||
+        anchorRef.current?.contains(target) ||
+        controlsRef.current?.contains(target)
+      ) {
+        return;
+      }
       onClose();
     };
     const onKey = (e: KeyboardEvent) => {
@@ -1479,7 +1771,7 @@ function SettingsMenu({
       document.removeEventListener('mousedown', onDown);
       document.removeEventListener('keydown', onKey);
     };
-  }, [onClose, compact, anchorRef]);
+  }, [onClose, compact, anchorRef, controlsRef]);
 
   // Keyboard users land inside the menu, and on the first item of each page as
   // they move through it, instead of tabbing blind past the player to find it.
@@ -1504,7 +1796,7 @@ function SettingsMenu({
     items[(at + step + items.length) % items.length]?.focus();
   };
 
-  const activeQuality = qualityOptions.find((q) => q.file.objectUrl === file.objectUrl);
+  const activeQuality = qualityChoices.find((q) => q.selected);
 
   const body = (
     <div
@@ -1519,91 +1811,124 @@ function SettingsMenu({
             // less than this menu needs - so anchoring inside it cut Fullscreen
             // and the file readout off entirely. Fixed to the viewport instead,
             // which is also the control surface a phone expects.
-            'fixed inset-x-0 bottom-0 z-50 max-h-[70vh] overflow-y-auto scrollbar-thin rounded-t-2xl border-t border-border bg-card/95 backdrop-blur-md shadow-2xl text-sm pb-[env(safe-area-inset-bottom)]'
-          : // Width is capped against the viewport so the menu cannot push past
-            // the edge of a narrow window; the list scrolls instead.
-            'absolute top-11 right-0 w-[min(16rem,calc(100vw-2rem))] max-h-[min(20rem,60vh)] overflow-y-auto scrollbar-thin rounded-xl border border-border bg-card/95 backdrop-blur-md shadow-xl text-sm z-20'
+            'player-menu fixed inset-x-0 bottom-0 z-50 max-h-[70vh] overflow-y-auto scrollbar-thin rounded-t-2xl border-t text-sm pb-[env(safe-area-inset-bottom)]'
+          : // Sits on the picture just above the docked bar, under the gear
+            // that opened it, and is capped to the picture's own height: the
+            // list scrolls rather than being cut off. In full screen the bar
+            // floats over the picture, so the menu rises clear of it.
+            'player-menu absolute bottom-2.5 right-2.5 z-30 w-[min(17rem,calc(100%-1.25rem))] max-h-[calc(100%-1.25rem)] group-data-[fs]/stage:bottom-[5.5rem] group-data-[fs]/stage:max-h-[calc(100%-6.5rem)] overflow-y-auto scrollbar-thin rounded-xl border text-sm'
       }
     >
       {page === 'root' && (
         <div className="py-1.5">
-          {showQuality && (
-            <Row
-              label="Quality"
-              value={activeQuality?.label ?? resolution ?? '—'}
-              onClick={() => setPage('quality')}
-            />
-          )}
           <Row
+            icon={<Layers size={14} />}
+            label="Quality"
+            value={activeQuality?.label ?? resolution ?? 'Original'}
+            onClick={() => setPage('quality')}
+          />
+          <Row
+            icon={<Gauge size={14} />}
             label="Speed"
-            value={speed === 1 ? 'Normal' : `${speed}x`}
+            value={speed === 1 ? 'Normal' : `${speed}×`}
             onClick={() => setPage('speed')}
           />
           {audioTracks.length > 1 && (
             <Row
+              icon={<AudioLines size={14} />}
               label="Audio"
               value={audioTracks.find((t) => t.id === activeAudio)?.label ?? 'Default'}
               onClick={() => setPage('audio')}
             />
           )}
-          {textTracks.length > 0 ? (
+          <Row
+            icon={<Captions size={14} />}
+            label="Subtitles"
+            value={
+              textTracks.length > 0
+                ? (textTracks.find((t) => t.id === activeText)?.label ?? 'Off')
+                : 'Add a file'
+            }
+            onClick={textTracks.length > 0 ? () => setPage('subtitles') : onLoadSubtitles}
+          />
+          {!compact && (
             <Row
-              label="Subtitles"
-              value={textTracks.find((t) => t.id === activeText)?.label ?? 'Off'}
-              onClick={() => setPage('subtitles')}
+              icon={<Keyboard size={14} />}
+              label="Keyboard shortcuts"
+              value=""
+              onClick={() => setPage('keys')}
             />
-          ) : (
-            <Row label="Subtitles" value="Load .srt / .vtt" onClick={onLoadSubtitles} />
           )}
 
-          <div className="my-1.5 border-t border-border" />
-
-          <button
-            type="button"
-            role="menuitem"
-            onClick={onPip}
-            className="w-full text-left px-3.5 py-2 hover:bg-muted focus-visible:bg-muted outline-none transition-colors text-xs"
-          >
-            Picture-in-picture
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            onClick={onFullscreen}
-            className="w-full text-left px-3.5 py-2 hover:bg-muted focus-visible:bg-muted outline-none transition-colors text-xs"
-          >
-            Fullscreen
-          </button>
-
-          {/* The honest readout: what this file actually is, rather than a
-              resolution menu pretending there is a choice. */}
-          <div className="mt-1.5 px-3.5 pt-2 pb-1 border-t border-border">
-            <p className="text-[10px] leading-relaxed text-muted-foreground break-words">
-              {resolution ?? 'Unknown'}
-              {bitrate > 0 && ` · ${bitrate.toFixed(1)} Mbps`}
-              {` · ${formatSize(file.size)}`}
-            </p>
-            {!showQuality && (
-              <p className="text-[10px] leading-snug text-muted-foreground/70 mt-1">
-                Playing at the file&rsquo;s full quality. Load another copy of this episode to
-                switch resolutions.
-              </p>
-            )}
-          </div>
+          {/* What this file actually is. */}
+          <p className="mt-1.5 border-t border-white/[0.07] px-3.5 pt-2 pb-1 font-mono text-[10px] leading-relaxed text-muted-foreground break-words">
+            {resolution ?? 'Unknown'}
+            {bitrate > 0 && ` · ${bitrate.toFixed(1)} Mbps`}
+            {` · ${formatSize(file.size)}`}
+          </p>
         </div>
       )}
 
       {page === 'quality' && (
         <Sub title="Quality" onBack={() => setPage('root')} onClose={onClose}>
-          {qualityOptions.map((option) => (
+          {qualityChoices.map((option) => (
             <Choice
-              key={option.file.objectUrl}
+              key={option.id}
               label={option.label}
-              hint={option.bitrateMbps > 0 ? `${option.bitrateMbps.toFixed(1)} Mbps` : undefined}
-              selected={option.file.objectUrl === file.objectUrl}
-              onClick={() => onQuality(option.file)}
+              hint={option.hint}
+              selected={option.selected}
+              onClick={option.onPick}
             />
           ))}
+          <p className="mt-1 border-t border-white/[0.07] px-3.5 pt-2 pb-1.5 text-[10.5px] leading-snug text-muted-foreground">
+            {qualityNote}
+          </p>
+          {onAddQuality && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={onAddQuality}
+              className="player-menu-item flex w-full items-center gap-2 px-3.5 py-2 text-left text-xs font-medium text-primary"
+            >
+              <Plus size={13} className="shrink-0" />
+              Add another quality…
+            </button>
+          )}
+        </Sub>
+      )}
+
+      {page === 'keys' && (
+        <Sub title="Keyboard shortcuts" onBack={() => setPage('root')} onClose={onClose}>
+          <dl className="px-3.5 py-1 text-xs">
+            {(
+              [
+                ['Play / pause', 'Space', 'K'],
+                [`Back / forward ${SEEK_STEP}s`, '←', '→'],
+                ['Back / forward 10s', 'J', 'L'],
+                ['Volume', '↑', '↓'],
+                ['Mute', 'M'],
+                ['Full screen', 'F'],
+                ['Subtitles', 'C'],
+                ['Slower / faster', '<', '>'],
+                ['Jump to 0-90%', '0', '9'],
+              ] as string[][]
+            ).map(([what, ...keys]) => (
+              <div key={what} className="flex items-center justify-between gap-3 py-1">
+                <dt className="text-muted-foreground">{what}</dt>
+                <dd className="flex shrink-0 gap-1">
+                  {keys.map((key) => (
+                    <kbd key={key} className="player-kbd">
+                      {key}
+                    </kbd>
+                  ))}
+                </dd>
+              </div>
+            ))}
+          </dl>
+          <p className="border-t border-white/[0.07] px-3.5 pt-2 pb-1.5 text-[10.5px] leading-snug text-muted-foreground">
+            They work while the pointer is over the video. On a phone, double-tap the left or right
+            side to skip {SEEK_STEP} seconds.
+          </p>
         </Sub>
       )}
 
@@ -1652,7 +1977,7 @@ function SettingsMenu({
             type="button"
             role="menuitem"
             onClick={onLoadSubtitles}
-            className="w-full text-left px-3.5 py-2 mt-1 border-t border-border hover:bg-muted focus-visible:bg-muted outline-none transition-colors text-xs text-muted-foreground"
+            className="player-menu-item w-full text-left px-3.5 py-2 mt-1 border-t border-white/[0.07] text-xs text-muted-foreground"
           >
             Load a subtitle file…
           </button>
@@ -1675,23 +2000,35 @@ function SettingsMenu({
     <>
       {/* Scrim: makes "tap outside to dismiss" a real target rather than a
           guess, and dims the video the way a sheet is expected to. */}
-      <div className="fixed inset-0 z-40 bg-black/50" aria-hidden onClick={onClose} />
+      <div className="fixed inset-0 z-40 bg-black/60" aria-hidden onClick={onClose} />
       {body}
     </>,
     target
   );
 }
 
-function Row({ label, value, onClick }: { label: string; value: string; onClick: () => void }) {
+function Row({
+  icon,
+  label,
+  value,
+  onClick,
+}: {
+  icon: React.ReactNode;
+  label: string;
+  value: string;
+  onClick: () => void;
+}) {
   return (
     <button
       type="button"
       role="menuitem"
       onClick={onClick}
-      className="w-full flex items-center justify-between gap-3 px-3.5 py-2 hover:bg-muted focus-visible:bg-muted outline-none transition-colors text-xs"
+      className="player-menu-item flex w-full items-center gap-2.5 px-3.5 py-2 text-xs"
     >
-      <span className="text-foreground shrink-0">{label}</span>
-      <span className="text-muted-foreground truncate">{value}</span>
+      <span className="shrink-0 text-muted-foreground">{icon}</span>
+      <span className="shrink-0 text-foreground">{label}</span>
+      <span className="ml-auto min-w-0 truncate text-muted-foreground">{value}</span>
+      <ChevronRight size={13} className="-mr-1 shrink-0 text-muted-foreground/60" />
     </button>
   );
 }
@@ -1709,12 +2046,12 @@ function Sub({
 }) {
   return (
     <div className="py-1.5">
-      <div className="flex items-center gap-1 px-2 pb-1.5 mb-1 border-b border-border">
+      <div className="flex items-center gap-1 px-2 pb-1.5 mb-1 border-b border-white/[0.07]">
         <button
           type="button"
           onClick={onBack}
           aria-label="Back"
-          className="h-7 w-7 inline-flex items-center justify-center rounded-md hover:bg-muted transition-colors"
+          className="player-menu-item h-7 w-7 inline-flex items-center justify-center rounded-md"
         >
           <ChevronLeft size={14} />
         </button>
@@ -1723,7 +2060,7 @@ function Sub({
           type="button"
           onClick={onClose}
           aria-label="Close settings"
-          className="h-7 w-7 inline-flex items-center justify-center rounded-md hover:bg-muted transition-colors"
+          className="player-menu-item h-7 w-7 inline-flex items-center justify-center rounded-md"
         >
           <X size={13} />
         </button>
@@ -1750,7 +2087,7 @@ function Choice({
       role="menuitemradio"
       aria-checked={selected}
       onClick={onClick}
-      className="w-full flex items-center gap-2 px-3.5 py-2 hover:bg-muted focus-visible:bg-muted outline-none transition-colors text-xs"
+      className="player-menu-item w-full flex items-center gap-2 px-3.5 py-2 text-xs"
     >
       <Check
         size={13}
@@ -1758,7 +2095,11 @@ function Choice({
         aria-hidden
       />
       <span className="flex-1 text-left truncate">{label}</span>
-      {hint && <span className="text-[10px] text-muted-foreground shrink-0">{hint}</span>}
+      {hint && (
+        <span className="shrink-0 font-mono text-[10px] tabular-nums text-muted-foreground">
+          {hint}
+        </span>
+      )}
     </button>
   );
 }

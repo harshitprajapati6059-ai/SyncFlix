@@ -10,6 +10,7 @@
  *   page OPEN/CLOSE_SIDEBAR → worker (dock or tear down the sidebar)
  *   worker SYNC_EVENT    → page (local player actions from the video tab)
  *   worker EXTENSION_STATE → page (drives the ExtensionState UI)
+ *   worker FORGET_ROOM   → page (the room was left from the docked panel)
  *
  * It runs in frames as well as top-level tabs, because the docked sidebar is an
  * iframe of this same site and needs the very same relay - that is what lets
@@ -99,6 +100,10 @@ function connect(): void {
       postToPage('EXTENSION_STATE', msg.payload);
     } else if (msg.type === 'SYNC_EVENT') {
       postToPage('SYNC_EVENT', msg.payload);
+    } else if (msg.type === 'FORGET_ROOM') {
+      // The room was left from the docked panel. A tab that handed the room
+      // over must not take it back - see forgetRoom in the worker.
+      postToPage('FORGET_ROOM');
     }
   });
 

@@ -97,6 +97,8 @@ export interface ExtensionStatePayload {
   roomTabs: number;
   /** Player tabs the worker can route to. 0 means sync events have nowhere to go. */
   playerTabs: number;
+  /** Code of the room on offer, for the popup. Null when there is none. */
+  roomCode?: string | null;
   /** Identity of the video in the active player tab (null when none attached). */
   videoId: string | null;
   videoUrl: string | null;
@@ -126,6 +128,18 @@ export interface ExtensionStatePayload {
 export interface PopupStatePayload extends ExtensionStatePayload {
   pendingOrigins: string[];
 }
+
+/** The manifest `commands` entry that shows and hides the docked sidebar. */
+export const TOGGLE_COMMAND = 'toggle-sidebar';
+
+// ─── Sidebar host ⇄ companion frame ─────────────────────────────────────────
+// window.postMessage between the streaming page's sidebar script and the room
+// running in the frame it docked. Mirrored by website/src/services/sidebarFrame.ts.
+
+/** Messages sent BY the companion frame TO the sidebar host. */
+export const COMPANION_SOURCE = 'syncflix-companion';
+/** Messages sent BY the sidebar host TO the companion frame. */
+export const SIDEBAR_HOST_SOURCE = 'syncflix-sidebar';
 
 // ─── Validation of what crosses from a page ──────────────────────────────────
 // Page content is not ours: anything arriving from a window message is checked
@@ -220,6 +234,12 @@ export type PortMessage =
    */
   | { type: 'OPEN_SIDEBAR'; payload?: RoomInfo; call?: CallHandoff }
   | { type: 'CLOSE_SIDEBAR' }
+  /**
+   * Worker → sidebar: the keyboard shortcut was pressed on this tab. Slides the
+   * panel away if it is showing and back if it is collapsed - never a teardown,
+   * so the call inside it carries on either way.
+   */
+  | { type: 'TOGGLE_SIDEBAR' }
   /** Page → worker: the user left the room - stop offering it on streaming pages. */
   | { type: 'FORGET_ROOM' };
 

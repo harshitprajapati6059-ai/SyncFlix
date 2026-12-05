@@ -22,7 +22,11 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CornerUpLeft, MoreVertical, Plus, SmilePlus, Sparkles, Trash2, Users } from 'lucide-react';
-import type { ChatMessage } from '@/types/room';
+import type { ChatImageRef, ChatMessage } from '@/types/room';
+import type { ChatMediaManager } from '@/services/chatMedia';
+
+import ChatImage from './ChatImage';
+import PollCard from './PollCard';
 import { AppleEmojiText } from '@/components/AppleEmoji';
 import EmojiPickerButton from '@/components/EmojiPickerButton';
 import AnchoredPopover from '@/components/AnchoredPopover';
@@ -66,6 +70,11 @@ interface Props {
   onMentionUser: (username: string) => void;
   onDeleteForMe: (messageId: string) => void;
   onDeleteForEveryone: (messageId: string) => void;
+  /** Where chat pictures come from. Stable for the life of the room. */
+  media: ChatMediaManager;
+  onOpenImage: (image: ChatImageRef) => void;
+  onVotePoll: (messageId: string, option: number | null) => void;
+  onClosePoll: (messageId: string) => void;
   registerEl: (id: string, el: HTMLDivElement | null) => void;
 }
 
@@ -174,6 +183,10 @@ function ChatMessageRow({
   onMentionUser,
   onDeleteForMe,
   onDeleteForEveryone,
+  media,
+  onOpenImage,
+  onVotePoll,
+  onClosePoll,
   registerEl,
 }: Props) {
   const [dragX, setDragX] = useState(0);
@@ -186,6 +199,8 @@ function ChatMessageRow({
   const bubbleRef = useRef<HTMLDivElement>(null);
 
   const deleted = message.deleted === true;
+  const image = deleted ? null : (message.image ?? null);
+  const poll = deleted ? null : (message.poll ?? null);
 
   // Live gesture bookkeeping. A ref, not state: it changes on every touchmove
   // and none of it belongs on screen.
@@ -229,7 +244,26 @@ function ChatMessageRow({
       setDragX(0);
       setPanelOpen(true);
       navigator.vibrate?.(12);
+      // Lifting the finger still produces a click on whatever was under it -
+      // a picture (which would open full screen over this panel), a poll
+      // option (which would cast a vote), the sender's name. The hold was the
+      // gesture; that click is not one.
+      heldAt.current = Date.now();
     }, LONG_PRESS_MS);
+  }, []);
+
+  /** When the last hold fired, so the click that follows it can be dropped. */
+  const heldAt = useRef(0);
+  const swallowClickAfterHold = useCallback((e: React.MouseEvent) => {
+    // A window rather than a one-shot: some browsers follow a hold with more
+    // than one click (the tap, then a synthesised one), and all of them go.
+    if (Date.now() - heldAt.current > 900) return;
+    // Only what is really inside the message. The actions panel is portaled
+    // to <body> but still bubbles through here as far as React is concerned,
+    // and a quick tap on a reaction in it is exactly what the hold was for.
+    if (!wrapperRef.current?.contains(e.target as Node)) return;
+    e.preventDefault();
+    e.stopPropagation();
   }, []);
 
   const handleTouchMove = useCallback((e: React.TouchEvent) => {
@@ -320,6 +354,12 @@ function ChatMessageRow({
         onTouchMove={handleTouchMove}
         onTouchEnd={handleTouchEnd}
         onTouchCancel={handleTouchEnd}
+        onClickCapture={swallowClickAfterHold}
+        // A hold is ours; without this the browser also raises its own menu
+        // ("Save image", "Copy link") on top of the actions panel.
+        onContextMenu={(e) => {
+          if (Date.now() - heldAt.current < 900 || longPressTimer.current) e.preventDefault();
+        }}
         className={`flex w-full min-w-0 flex-col gap-0.5 ${isSelf ? 'items-end' : 'items-start'}`}
         style={{
           transform: dragX ? `translateX(${dragX}px)` : undefined,
@@ -378,17 +418,28 @@ function ChatMessageRow({
         >
           <div
             ref={bubbleRef}
-            className={`min-w-0 ${BUBBLE_WIDTH} px-3 py-2 rounded-2xl text-xs leading-relaxed break-words transition-shadow ${
+            className={`min-w-0 ${BUBBLE_WIDTH} ${
+              // A picture runs almost to the bubble's edge; a poll is a card
+              // and takes the full share so its bars have room to mean something.
+              image ? 'p-1' : poll ? 'w-full px-3 py-2.5' : 'px-3 py-2'
+            } rounded-2xl text-xs leading-relaxed break-words transition-shadow ${
               deleted
                 ? 'bg-muted/40 text-muted-foreground italic ' +
                   (isSelf ? 'rounded-br-sm' : 'rounded-bl-sm')
-                : message.ai
-                  ? 'bg-gradient-to-br from-violet-500/20 to-primary/10 text-foreground rounded-bl-sm ring-1 ring-violet-400/30'
-                  : isSelf
-                    ? 'bg-primary text-primary-foreground rounded-br-sm'
-                    : pingsMe
-                      ? 'bg-[var(--status-warning-bg)] text-foreground rounded-bl-sm ring-1 ring-[var(--status-warning)]/40'
-                      : 'bg-muted text-foreground rounded-bl-sm'
+                : poll
+                  ? 'bg-card text-foreground ring-1 ring-border ' +
+                    (isSelf ? 'rounded-br-sm' : 'rounded-bl-sm')
+                  : message.ai
+                    ? 'bg-gradient-to-br from-violet-500/20 to-primary/10 text-foreground rounded-bl-sm ring-1 ring-violet-400/30'
+                    : isSelf
+                      ? 'bg-primary text-primary-foreground rounded-br-sm'
+                      : pingsMe
+                        ? 'bg-[var(--status-warning-bg)] text-foreground rounded-bl-sm ring-1 ring-[var(--status-warning)]/40'
+                        : 'bg-muted text-foreground rounded-bl-sm'
+            } ${
+              // A picture's own corners are round all the way; the bubble's
+              // squared-off tail would poke out from under one of them.
+              image ? '!rounded-2xl' : ''
             } ${highlighted ? 'ring-2 ring-primary' : ''}`}
           >
             {deleted ? (
@@ -396,13 +447,37 @@ function ChatMessageRow({
                 <Trash2 size={11} className="shrink-0" />
                 {isSelf ? 'You deleted this message' : 'This message was deleted'}
               </span>
-            ) : (
-              <MessageBody
-                text={message.message}
-                targets={mentionTargets}
+            ) : poll ? (
+              <PollCard
+                messageId={message.id}
+                question={message.message}
+                poll={poll}
                 myUserId={myUserId}
                 isSelf={isSelf}
+                onVote={onVotePoll}
+                onClose={onClosePoll}
               />
+            ) : (
+              <>
+                {image && (
+                  <ChatImage
+                    image={image}
+                    fromUserId={message.userId}
+                    media={media}
+                    onOpen={onOpenImage}
+                  />
+                )}
+                {message.message && (
+                  <div className={image ? 'px-2 pt-1.5 pb-1' : undefined}>
+                    <MessageBody
+                      text={message.message}
+                      targets={mentionTargets}
+                      myUserId={myUserId}
+                      isSelf={isSelf}
+                    />
+                  </div>
+                )}
+              </>
             )}
           </div>
 

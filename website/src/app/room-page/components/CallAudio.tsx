@@ -16,8 +16,29 @@
  * matter which tab is open or where the video is being drawn.
  */
 
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useRoom } from '@/context/RoomContext';
+import { audioContext } from '@/hooks/useSpeaking';
+
+/**
+ * Whether an <audio> element's volume can be set from script here.
+ *
+ * Everywhere but iOS, it can. iOS leaves volume to the hardware buttons: the
+ * property reads 1 whatever is written to it, so a per-person slider built on
+ * it alone would move and change nothing. Asked once, by trying.
+ */
+let elementVolumeWorks: boolean | null = null;
+function canSetElementVolume(): boolean {
+  if (elementVolumeWorks !== null) return elementVolumeWorks;
+  try {
+    const probe = document.createElement('audio');
+    probe.volume = 0.5;
+    elementVolumeWorks = probe.volume === 0.5;
+  } catch {
+    elementVolumeWorks = true;
+  }
+  return elementVolumeWorks;
+}
 
 /**
  * Elements whose play() the browser refused, waiting for a gesture.
@@ -60,8 +81,21 @@ function playAudio(el: HTMLAudioElement) {
   });
 }
 
-function RemoteAudio({ stream, muted }: { stream: MediaStream; muted: boolean }) {
+function RemoteAudio({
+  stream,
+  muted,
+  volume,
+}: {
+  stream: MediaStream;
+  muted: boolean;
+  volume: number;
+}) {
   const ref = useRef<HTMLAudioElement>(null);
+  // Where the element cannot be turned down (see canSetElementVolume), a quiet
+  // voice is played through a gain node instead and the element is silenced.
+  // Only then: at full volume nothing is rerouted, so the path every call has
+  // always used is untouched for everyone who never moves the slider.
+  const [viaGain, setViaGain] = useState(false);
 
   // Same shape as the tiles' attach helper: a srcObject assigned from script is
   // routinely left paused despite `autoPlay`, and the first play() can land
@@ -83,14 +117,59 @@ function RemoteAudio({ stream, muted }: { stream: MediaStream; muted: boolean })
   // the element rather than their track - which is shared with every surface
   // rendering them and would silence them for real.
   useEffect(() => {
-    if (ref.current) ref.current.muted = muted;
-  }, [muted]);
+    if (ref.current) ref.current.muted = muted || viaGain;
+  }, [muted, viaGain]);
+
+  // How loud this one person is for us. Same reasoning as muting: the element,
+  // never the track.
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    if (canSetElementVolume()) {
+      el.volume = volume;
+      setViaGain(false);
+      return;
+    }
+    if (volume >= 1 || muted) {
+      setViaGain(false);
+      return;
+    }
+    const track = stream.getAudioTracks()[0];
+    const ctx = audioContext();
+    if (!track || !ctx) return;
+    // A clone, so this graph and the speaking meter's never share a source:
+    // tearing one down must not take the other's audio with it.
+    const clone = track.clone();
+    let source: MediaStreamAudioSourceNode | null = null;
+    let gain: GainNode | null = null;
+    try {
+      source = ctx.createMediaStreamSource(new MediaStream([clone]));
+      gain = ctx.createGain();
+      gain.gain.value = volume;
+      source.connect(gain);
+      gain.connect(ctx.destination);
+      setViaGain(true);
+    } catch {
+      clone.stop();
+      setViaGain(false);
+      return;
+    }
+    return () => {
+      try {
+        source?.disconnect();
+        gain?.disconnect();
+      } catch {
+        /* already gone */
+      }
+      clone.stop();
+    };
+  }, [volume, muted, stream]);
 
   return <audio ref={ref} autoPlay />;
 }
 
 export default function CallAudio() {
-  const { currentUser, remoteStreams, mutedUserIds, videoCallState } = useRoom();
+  const { currentUser, remoteStreams, mutedUserIds, userVolumes, videoCallState } = useRoom();
 
   if (!videoCallState.inCall) return null;
 
@@ -110,6 +189,7 @@ export default function CallAudio() {
             key={`call-audio-${userId}`}
             stream={stream}
             muted={mutedUserIds.includes(userId)}
+            volume={userVolumes[userId] ?? 1}
           />
         ))}
     </>

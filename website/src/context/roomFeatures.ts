@@ -326,7 +326,8 @@ export function useRoomFeatures(d: Deps): RoomFeatures {
       playing: pos.playing,
       people: deps.roster.map((u) => u.username),
       chat: deps.chatMessagesRef.current
-        .filter((m) => !m.deleted && !m.localOnly && m.id !== excludeId)
+        // A bare picture has no words for the AI to read.
+        .filter((m) => !m.deleted && !m.localOnly && m.id !== excludeId && m.message)
         // The server keeps the last 12 for a question; no sense uploading more.
         .slice(-12)
         .map((m) => ({
@@ -411,7 +412,7 @@ export function useRoomFeatures(d: Deps): RoomFeatures {
       const deps = depsRef.current;
       const ctx = roomContext() ?? {};
       ctx.chat = messages
-        .filter((m) => !m.deleted)
+        .filter((m) => !m.deleted && m.message)
         .slice(-40)
         .map((m) => ({ u: m.username, m: m.message, ...(m.ai ? { ai: true } : {}) }));
       const res = await callAi({ task: 'catchup', asker: deps.selfName, context: ctx });

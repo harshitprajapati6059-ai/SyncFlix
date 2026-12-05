@@ -30,6 +30,8 @@ const useIsomorphicLayoutEffect = typeof window === 'undefined' ? useEffect : us
 export interface SmoothTabItem<T extends string> {
   id: T;
   label: string;
+  /** A tally shown beside the label, in the inline bar only. */
+  count?: number;
   /** Phone bar only. A glyph is what makes a destination recognisable at a glance. */
   Icon?: LucideIcon;
   /** Any CSS colour. The room passes the `--tab-*` tokens. */
@@ -185,7 +187,12 @@ export default function SmoothTabs<T extends string>({
                   {item.badge}
                 </span>
               )}
-              <span className="block truncate">{item.label}</span>
+              <span className="block truncate">
+                {item.label}
+                {layout === 'inline' && item.count !== undefined && (
+                  <span className="ml-1.5 font-mono-data font-medium opacity-70">{item.count}</span>
+                )}
+              </span>
               {!item.Icon && item.badge}
             </button>
           );

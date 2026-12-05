@@ -14,9 +14,20 @@ import { AppleEmojiText } from './AppleEmoji';
  */
 export function HoldBar({
   topClassName = 'top-2',
+  inline = false,
 }: {
   /** Clears whatever header the surface has, so the room code stays visible. */
   topClassName?: string;
+  /**
+   * Take a row of the layout instead of floating over it.
+   *
+   * Floating is right on the room page, which has width to spare around the
+   * pill. The docked panel has none: the pill is as wide as the column, so
+   * wherever it floats it covers something for the whole length of the hold -
+   * it used to sit on the Call / Chat / People tabs, which could not be
+   * clicked until whoever was away came back.
+   */
+  inline?: boolean;
 }) {
   const { features, currentUser, amHost } = useRoom();
   const { holds, resumeAt, holdingSelf, releaseHold, resumeAnyway } = features;
@@ -34,9 +45,18 @@ export function HoldBar({
     <div
       role="status"
       aria-live="polite"
-      className={`pointer-events-none fixed inset-x-0 ${topClassName} z-[60] flex justify-center px-3`}
+      data-hold-bar
+      className={
+        inline
+          ? 'flex shrink-0 justify-center border-b border-border bg-card px-3 py-2'
+          : `pointer-events-none fixed inset-x-0 ${topClassName} z-[60] flex justify-center px-3`
+      }
     >
-      <div className="pointer-events-auto flex max-w-[min(32rem,100%)] items-center gap-2.5 rounded-full border border-border bg-card/95 py-1.5 pl-3 pr-1.5 shadow-2xl backdrop-blur fade-in-up">
+      <div
+        className={`pointer-events-auto flex max-w-[min(32rem,100%)] items-center gap-2.5 rounded-full border border-border py-1.5 pl-3 pr-1.5 fade-in-up ${
+          inline ? 'bg-muted/60' : 'bg-card/95 shadow-2xl backdrop-blur'
+        }`}
+      >
         {counting ? (
           <>
             <span

@@ -20,16 +20,25 @@ import React, { useCallback, useEffect, useMemo, useRef, useState, KeyboardEvent
 import {
   ArrowDown,
   AtSign,
+  BarChart3,
   Bell,
   BellOff,
+  ImageIcon,
   Loader2,
   MessageSquare,
+  Plus,
   Send,
   Sparkles,
   X,
 } from 'lucide-react';
+import { toast } from 'sonner';
 import { useRoom } from '@/context/RoomContext';
-import type { ChatMessage, ChatReplyRef } from '@/types/room';
+import type { ChatImageRef, ChatMessage, ChatReplyRef } from '@/types/room';
+import type { TypingUser } from '@/context/chatExtras';
+import { prepareChatImage, type PreparedImage } from '@/services/chatMedia';
+import { chatPreviewText } from '@/utils/chatPreview';
+import { ImageLightbox } from './ChatImage';
+import PollComposer from './PollComposer';
 import { AppleEmojiText } from '@/components/AppleEmoji';
 import EmojiPickerButton from '@/components/EmojiPickerButton';
 import AppleEmojiInput from '@/components/AppleEmojiInput';
@@ -64,6 +73,57 @@ const HIGHLIGHT_MS = 1600;
 /** Fewer missed messages than this is quicker to just read. */
 const CATCH_UP_MIN = 4;
 
+/** A picture chosen but not yet sent. */
+interface PendingImage {
+  prepared: PreparedImage;
+  /** blob: URL for the composer's own preview. Revoked when it goes. */
+  previewUrl: string;
+}
+
+/** The first picture in a paste or a drop, if there is one. */
+function imageFileIn(data: DataTransfer | null): File | null {
+  if (!data) return null;
+  for (const item of Array.from(data.items ?? [])) {
+    if (item.kind === 'file' && item.type.startsWith('image/')) {
+      const file = item.getAsFile();
+      if (file) return file;
+    }
+  }
+  for (const file of Array.from(data.files ?? [])) {
+    if (file.type.startsWith('image/')) return file;
+  }
+  return null;
+}
+
+/** True when a drag is carrying files, as opposed to selected text or a link. */
+const hasFiles = (e: React.DragEvent) => Array.from(e.dataTransfer.types).includes('Files');
+
+function typingLabel(users: TypingUser[]): string {
+  if (users.length === 1) return `${users[0].username} is typing`;
+  if (users.length === 2) return `${users[0].username} and ${users[1].username} are typing`;
+  return `${users[0].username} and ${users.length - 1} others are typing`;
+}
+
+/** "Aarav is typing" with the three dots, as the last thing in the conversation. */
+function TypingRow({ users }: { users: TypingUser[] }) {
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      className="flex items-center gap-2 px-1 text-[10px] font-medium text-muted-foreground fade-in-up"
+    >
+      <span className="inline-flex items-center gap-[3px] rounded-full bg-muted px-2.5 py-2 text-muted-foreground">
+        <span className="typing-dot" />
+        <span className="typing-dot" />
+        <span className="typing-dot" />
+      </span>
+      <span className="min-w-0 truncate">
+        <AppleEmojiText text={typingLabel(users)} size={12} />
+      </span>
+    </div>
+  );
+}
+
 export default function ChatPanel() {
   const {
     chatMessages,
@@ -75,7 +135,13 @@ export default function ChatPanel() {
     users,
     connectionStatus,
     features,
+    chat,
   } = useRoom();
+  const { typingUsers, notifyTyping, votePoll, closePoll, media } = chat;
+  // Off the channel a broadcast falls back to a web request per event, which
+  // is no way to say "typing". Read through a ref by the keystroke handlers.
+  const onlineRef = useRef(connectionStatus === 'connected');
+  onlineRef.current = connectionStatus === 'connected';
   const [input, setInput] = useState('');
   const myIdForCatchUp = currentUser?.userId;
 
@@ -228,6 +294,29 @@ export default function ChatPanel() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [chatMessages.length, myId, scrollToBottom]);
 
+  // Someone starting to type adds a row at the foot of the list. Follow it the
+  // way a message is followed: only if you were already down there.
+  const someoneTyping = typingUsers.length > 0;
+  useEffect(() => {
+    if (someoneTyping && atBottomRef.current) scrollToBottom('smooth');
+  }, [someoneTyping, scrollToBottom]);
+
+  // The list changes height without a message arriving: a phone's keyboard
+  // opening takes half of it, the reply bar and the poll form each take a
+  // slice. Whoever was reading the latest message should still be reading it
+  // afterwards, not looking at whatever is now half a screen further up.
+  useEffect(() => {
+    const list = listRef.current;
+    if (!list || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      if (!atBottomRef.current) return;
+      list.scrollTop = list.scrollHeight;
+      lastScrollTopRef.current = list.scrollTop;
+    });
+    observer.observe(list);
+    return () => observer.disconnect();
+  }, []);
+
   // ─── Reply quotes ──────────────────────────────────────────────────────────
   const registerEl = useCallback((id: string, el: HTMLDivElement | null) => {
     if (el) messageEls.current.set(id, el);
@@ -239,7 +328,8 @@ export default function ChatPanel() {
       id: message.id,
       userId: message.userId,
       username: message.username,
-      message: message.message,
+      // A picture or a poll has no text of its own to quote.
+      message: chatPreviewText(message),
     });
     inputRef.current?.focus();
   }, []);
@@ -290,6 +380,7 @@ export default function ChatPanel() {
         MAX_MESSAGE_LENGTH
       );
       setInput(next);
+      if (next.trim() && onlineRef.current) notifyTyping(true);
       const nextCaret = Math.min(caret + text.length, next.length);
       requestAnimationFrame(() => {
         el?.focus();
@@ -297,7 +388,7 @@ export default function ChatPanel() {
         refreshMention(next, nextCaret);
       });
     },
-    [refreshMention]
+    [refreshMention, notifyTyping]
   );
 
   // Stable, so memoised rows are not all re-rendered by a new arrow each pass.
@@ -332,18 +423,193 @@ export default function ChatPanel() {
     if (online) setNotSent(false);
   }, [online]);
 
+  // ─── Pictures ──────────────────────────────────────────────────────────────
+  const [pendingImage, setPendingImage] = useState<PendingImage | null>(null);
+  const [preparingImage, setPreparingImage] = useState(false);
+  const [lightbox, setLightbox] = useState<ChatImageRef | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  /** Bumped per pick, so a slow decode that was replaced or cancelled is dropped. */
+  const pickSeq = useRef(0);
+
+  const clearPendingImage = useCallback(() => {
+    pickSeq.current += 1;
+    setPreparingImage(false);
+    setPendingImage((current) => {
+      if (current) URL.revokeObjectURL(current.previewUrl);
+      return null;
+    });
+  }, []);
+
+  // The preview URL is ours to release if the panel goes with a picture in hand.
+  const pendingRef = useRef<PendingImage | null>(null);
+  pendingRef.current = pendingImage;
+  useEffect(
+    () => () => {
+      if (pendingRef.current) URL.revokeObjectURL(pendingRef.current.previewUrl);
+    },
+    []
+  );
+
+  const attachImage = useCallback(async (file: Blob) => {
+    const seq = ++pickSeq.current;
+    setPreparingImage(true);
+    try {
+      const prepared = await prepareChatImage(file);
+      if (seq !== pickSeq.current) return;
+      const previewUrl = URL.createObjectURL(prepared.blob);
+      setPendingImage((current) => {
+        if (current) URL.revokeObjectURL(current.previewUrl);
+        return { prepared, previewUrl };
+      });
+      inputRef.current?.focus();
+    } catch (err) {
+      if (seq !== pickSeq.current) return;
+      toast.error(
+        err instanceof Error && err.message === 'too-large'
+          ? 'That picture is too large to send.'
+          : "Couldn't read that picture. Try a JPG or PNG."
+      );
+    } finally {
+      if (seq === pickSeq.current) setPreparingImage(false);
+    }
+  }, []);
+
+  const handlePaste = useCallback(
+    (e: React.ClipboardEvent<HTMLInputElement>) => {
+      // Copying from a spreadsheet or a document puts a picture of the text on
+      // the clipboard beside the text itself. Someone pasting that wants the
+      // words, so a picture only counts when it is all there is.
+      if (e.clipboardData.getData('text/plain').trim()) return;
+      const file = imageFileIn(e.clipboardData);
+      if (!file) return; // nothing we take: the field handles it
+      e.preventDefault();
+      void attachImage(file);
+    },
+    [attachImage]
+  );
+
+  // Dropping a picture anywhere on the panel attaches it. The counter is what
+  // makes the highlight survive the pointer crossing child elements, each of
+  // which fires its own enter and leave.
+  const [dragging, setDragging] = useState(false);
+  const dragDepth = useRef(0);
+  const handleDrop = useCallback(
+    (e: React.DragEvent) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      dragDepth.current = 0;
+      setDragging(false);
+      const file = imageFileIn(e.dataTransfer);
+      if (file) void attachImage(file);
+      else toast.error('Only pictures can be dropped into chat.');
+    },
+    [attachImage]
+  );
+
+  // ─── The + menu and the poll form ──────────────────────────────────────────
+  const [attachOpen, setAttachOpen] = useState(false);
+  const [pollOpen, setPollOpen] = useState(false);
+  const attachRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!attachOpen) return;
+    const onDown = (e: MouseEvent | TouchEvent) => {
+      if (!attachRef.current?.contains(e.target as Node)) setAttachOpen(false);
+    };
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') setAttachOpen(false);
+    };
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('touchstart', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('touchstart', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [attachOpen]);
+
+  const sendPoll = useCallback(
+    (question: string, options: string[]) => {
+      if (!online) {
+        setNotSent(true);
+        return;
+      }
+      sendChatMessage(question, null, { poll: { options } });
+      setPollOpen(false);
+      inputRef.current?.focus();
+    },
+    [online, sendChatMessage]
+  );
+
   const handleSend = useCallback(() => {
     const msg = input.trim();
-    if (!msg) return;
+    if (!msg && !pendingImage) return;
+    // The picture is a moment from ready. Sending now would post the caption
+    // alone and leave the picture behind in the composer.
+    if (preparingImage) return;
     if (!online) {
       setNotSent(true);
       return;
     }
-    sendChatMessage(msg, replyTo);
+    if (pendingImage) {
+      const { prepared } = pendingImage;
+      sendChatMessage(msg, replyTo, {
+        image: {
+          ref: {
+            w: prepared.w,
+            h: prepared.h,
+            size: prepared.blob.size,
+            mime: prepared.mime,
+            thumb: prepared.thumb,
+          },
+          blob: prepared.blob,
+        },
+      });
+      clearPendingImage();
+    } else {
+      sendChatMessage(msg, replyTo);
+    }
+    notifyTyping(false);
     setInput('');
     setReplyTo(null);
     setMention(null);
-  }, [input, online, replyTo, sendChatMessage]);
+  }, [
+    input,
+    online,
+    replyTo,
+    sendChatMessage,
+    pendingImage,
+    preparingImage,
+    clearPendingImage,
+    notifyTyping,
+  ]);
+
+  // A vote cast while cut off from the room would show here and nowhere else,
+  // and nothing would ever reconcile the two tallies.
+  const voteIfOnline = useCallback(
+    (messageId: string, option: number | null) => {
+      if (!online) {
+        toast.error("You're not connected to the room. Try again in a moment.", {
+          id: 'poll-offline',
+        });
+        return;
+      }
+      votePoll(messageId, option);
+    },
+    [online, votePoll]
+  );
+  const closePollIfOnline = useCallback(
+    (messageId: string) => {
+      if (!online) {
+        toast.error("You're not connected to the room. Try again in a moment.", {
+          id: 'poll-offline',
+        });
+        return;
+      }
+      closePoll(messageId);
+    },
+    [online, closePoll]
+  );
 
   const handleKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
     if (mentionOpen) {
@@ -415,10 +681,42 @@ export default function ChatPanel() {
           ? 'Background notifications on'
           : 'Background notifications off';
 
+  const canSend = Boolean(input.trim() || pendingImage) && !preparingImage;
+
   return (
-    <div className="flex flex-col h-full overflow-hidden">
+    <div
+      className="relative flex flex-col h-full overflow-hidden"
+      onDragEnter={(e) => {
+        if (!hasFiles(e)) return;
+        dragDepth.current += 1;
+        setDragging(true);
+      }}
+      onDragOver={(e) => {
+        if (hasFiles(e)) e.preventDefault();
+      }}
+      onDragLeave={(e) => {
+        if (!hasFiles(e)) return;
+        dragDepth.current = Math.max(0, dragDepth.current - 1);
+        if (dragDepth.current === 0) setDragging(false);
+      }}
+      onDrop={handleDrop}
+    >
+      {dragging && (
+        <div className="pointer-events-none absolute inset-2 z-40 flex flex-col items-center justify-center gap-2 rounded-2xl border-2 border-dashed border-primary bg-background/90 text-primary fade-in">
+          <ImageIcon size={26} />
+          <span className="text-xs font-semibold">Drop a picture to send it</span>
+        </div>
+      )}
+      {lightbox && (
+        <ImageLightbox image={lightbox} media={media} onClose={() => setLightbox(null)} />
+      )}
       {/* Header */}
-      <div className="flex items-center justify-between gap-2 px-4 py-3 border-b border-border shrink-0">
+      {/* data-chat-header: on a phone it steps aside while the keyboard is
+          up - see tailwind.css. */}
+      <div
+        data-chat-header
+        className="flex items-center justify-between gap-2 px-4 py-3 border-b border-border shrink-0"
+      >
         <div className="flex items-center gap-2 min-w-0">
           <MessageSquare size={13} className="text-muted-foreground" />
           <span className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
@@ -452,7 +750,7 @@ export default function ChatPanel() {
           onScroll={handleScroll}
           className="h-full overflow-y-auto scrollbar-thin px-3 py-2 space-y-3"
         >
-          {chatMessages.length === 0 ? (
+          {chatMessages.length === 0 && !someoneTyping ? (
             <div className="flex flex-col items-center justify-center h-full gap-3 text-center px-6">
               <MessageSquare size={28} className="text-muted-foreground opacity-40" />
               <p className="text-xs text-muted-foreground">No messages yet</p>
@@ -476,10 +774,15 @@ export default function ChatPanel() {
                 onMentionUser={mentionUser}
                 onDeleteForMe={handleDeleteForMe}
                 onDeleteForEveryone={deleteMessageForEveryone}
+                media={media}
+                onOpenImage={setLightbox}
+                onVotePoll={voteIfOnline}
+                onClosePoll={closePollIfOnline}
                 registerEl={registerEl}
               />
             ))
           )}
+          {someoneTyping && <TypingRow users={typingUsers} />}
           <div ref={bottomRef} />
         </div>
 
@@ -575,6 +878,45 @@ export default function ChatPanel() {
           </div>
         )}
 
+        {pollOpen && <PollComposer onSubmit={sendPoll} onCancel={() => setPollOpen(false)} />}
+
+        {(pendingImage || preparingImage) && (
+          <div className="mb-2 flex items-center gap-2.5 rounded-xl border border-border bg-muted/60 p-1.5 fade-in-up">
+            <div className="relative h-14 w-14 shrink-0 overflow-hidden rounded-lg bg-black/30">
+              {pendingImage ? (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img
+                  src={pendingImage.previewUrl}
+                  alt="Picture ready to send"
+                  className="h-full w-full object-cover"
+                />
+              ) : (
+                <span className="absolute inset-0 flex items-center justify-center">
+                  <Loader2 size={16} className="animate-spin text-muted-foreground" />
+                </span>
+              )}
+            </div>
+            <div className="min-w-0 flex-1">
+              <p className="text-[11px] font-semibold text-foreground">
+                {pendingImage ? 'Picture ready' : 'Getting the picture ready...'}
+              </p>
+              <p className="text-[10px] leading-snug text-muted-foreground">
+                {pendingImage
+                  ? 'Add a caption or just press send. It goes straight to the room, never to a server.'
+                  : 'One moment'}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={clearPendingImage}
+              aria-label="Remove picture"
+              className="shrink-0 tap-44 p-1.5 rounded-lg text-muted-foreground hover:text-foreground transition-colors"
+            >
+              <X size={14} />
+            </button>
+          </div>
+        )}
+
         <div className="relative">
           {mentionOpen && (
             <div className="absolute bottom-full left-0 right-0 mb-2 max-h-44 overflow-y-auto scrollbar-thin rounded-xl border border-border bg-card shadow-xl z-30 fade-in-up">
@@ -626,7 +968,84 @@ export default function ChatPanel() {
             </div>
           )}
 
-          <div className="flex items-center gap-2 bg-input border border-border rounded-xl px-3 py-2 focus-within:border-ring focus-within:ring-1 focus-within:ring-ring transition-all duration-150">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/*"
+            className="hidden"
+            tabIndex={-1}
+            aria-hidden
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              // Cleared so picking the same picture twice in a row still fires.
+              e.target.value = '';
+              if (file) void attachImage(file);
+            }}
+          />
+
+          <div className="flex items-center gap-1.5 sm:gap-2 bg-input border border-border rounded-xl pl-1.5 pr-2 sm:pl-2 sm:pr-3 py-1 sm:py-2 focus-within:border-ring focus-within:ring-1 focus-within:ring-ring transition-all duration-150">
+            <div ref={attachRef} className="relative shrink-0">
+              <button
+                type="button"
+                onClick={() => setAttachOpen((open) => !open)}
+                aria-label="Add a picture or a poll"
+                aria-haspopup="menu"
+                aria-expanded={attachOpen}
+                className={`tap-44 p-1 rounded-lg transition-all duration-150 active:scale-95 ${
+                  attachOpen ? 'text-primary' : 'text-muted-foreground hover:text-primary'
+                }`}
+              >
+                <Plus
+                  size={16}
+                  className={`transition-transform duration-150 ${attachOpen ? 'rotate-45' : ''}`}
+                />
+              </button>
+              {attachOpen && (
+                <div
+                  role="menu"
+                  className="absolute bottom-full left-0 mb-2 w-44 overflow-hidden rounded-xl border border-border bg-card py-1 shadow-xl z-30 fade-in-up"
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setAttachOpen(false);
+                      fileInputRef.current?.click();
+                    }}
+                    className="flex w-full items-center gap-2.5 px-3 py-2.5 text-left text-xs font-medium text-foreground hover:bg-muted transition-colors"
+                  >
+                    <ImageIcon size={14} className="shrink-0 text-primary" />
+                    Photo
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setAttachOpen(false);
+                      setPollOpen(true);
+                    }}
+                    className="flex w-full items-center gap-2.5 px-3 py-2.5 text-left text-xs font-medium text-foreground hover:bg-muted transition-colors"
+                  >
+                    <BarChart3 size={14} className="shrink-0 text-primary" />
+                    Poll
+                  </button>
+                  {/* On a phone the @ button gives its place in the row to
+                      the text field, and lives here instead. */}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setAttachOpen(false);
+                      insertAtCaret('@');
+                    }}
+                    className="flex sm:hidden w-full items-center gap-2.5 px-3 py-2.5 text-left text-xs font-medium text-foreground hover:bg-muted transition-colors"
+                  >
+                    <AtSign size={14} className="shrink-0 text-primary" />
+                    Mention
+                  </button>
+                </div>
+              )}
+            </div>
             <AppleEmojiInput
               ref={inputRef}
               wrapperClassName="flex-1 min-w-0"
@@ -634,13 +1053,26 @@ export default function ChatPanel() {
               value={input}
               onChange={(e) => {
                 setInput(e.target.value);
+                if (onlineRef.current) notifyTyping(e.target.value.trim() !== '');
                 refreshMention(e.target.value, e.target.selectionStart);
               }}
+              onPaste={handlePaste}
+              enterKeyHint="send"
+              autoComplete="off"
               onKeyUp={(e) => refreshMention(e.currentTarget.value, e.currentTarget.selectionStart)}
               onClick={(e) => refreshMention(e.currentTarget.value, e.currentTarget.selectionStart)}
-              onBlur={() => setMention(null)}
+              onBlur={() => {
+                setMention(null);
+                notifyTyping(false);
+              }}
               onKeyDown={handleKeyDown}
-              placeholder={replyTo ? `Reply to ${replyTo.username}...` : 'Message... (try @ai)'}
+              placeholder={
+                pendingImage
+                  ? 'Add a caption...'
+                  : replyTo
+                    ? `Reply to ${replyTo.username}...`
+                    : 'Message... (try @ai)'
+              }
               maxLength={MAX_MESSAGE_LENGTH}
               // text-base below sm keeps iOS from zooming the room in the
               // moment this is focused; see .input-field for the full note.
@@ -650,7 +1082,7 @@ export default function ChatPanel() {
               type="button"
               onClick={() => insertAtCaret('@')}
               aria-label="Mention someone"
-              className="shrink-0 tap-44 p-1 rounded-lg text-muted-foreground hover:text-primary transition-all duration-150 active:scale-95"
+              className="hidden sm:block shrink-0 tap-44 p-1 rounded-lg text-muted-foreground hover:text-primary transition-all duration-150 active:scale-95"
             >
               <AtSign size={14} />
             </button>
@@ -662,9 +1094,17 @@ export default function ChatPanel() {
             />
             <button
               type="button"
-              onClick={handleSend}
-              disabled={!input.trim()}
-              className="shrink-0 tap-44 p-1 rounded-lg text-muted-foreground hover:text-primary disabled:opacity-30 transition-all duration-150 active:scale-95"
+              // Keeps focus in the field: on a phone, a button taking focus
+              // closes the keyboard after every single message.
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                handleSend();
+                inputRef.current?.focus();
+              }}
+              disabled={!canSend}
+              className={`shrink-0 tap-44 p-1 rounded-lg disabled:opacity-30 transition-all duration-150 active:scale-95 ${
+                canSend ? 'text-primary' : 'text-muted-foreground'
+              }`}
               aria-label="Send message"
             >
               <Send size={13} />

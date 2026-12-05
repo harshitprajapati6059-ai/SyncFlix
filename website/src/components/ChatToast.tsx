@@ -14,6 +14,7 @@ import React from 'react';
 import { toast } from 'sonner';
 import { AtSign, X } from 'lucide-react';
 import { AppleEmojiText } from './AppleEmoji';
+import { isSidebarFrame } from '@/services/sidebarFrame';
 
 interface ChatToastProps {
   username: string;
@@ -113,6 +114,26 @@ function ChatToast({ username, body, isMention, extraCount, onOpen, onClose }: C
 const CHAT_TOAST_ID = 'syncflix-chat-incoming';
 
 /**
+ * The card's own clock.
+ *
+ * Sonner would time it out for us, but sonner stops the clock for as long as
+ * the pointer is over the toast - and decides that from wherever the pointer
+ * happens to be resting when the toast slides in. In a panel a few hundred
+ * pixels wide the pointer is nearly always resting somewhere the card lands or
+ * passes through, so the clock never started and the card stayed until the
+ * mouse was next moved away: a message preview parked over the room for
+ * minutes. A chat notice is not worth holding the screen for, so it gets a
+ * fixed life that nothing extends except another message.
+ */
+let closeTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearCloseTimer(): void {
+  if (closeTimer === null) return;
+  clearTimeout(closeTimer);
+  closeTimer = null;
+}
+
+/**
  * Sonner paints a container of its own around every toast. This card *is* the
  * container, so that one is stripped back to nothing rather than framing ours
  * in a second border.
@@ -126,11 +147,46 @@ const BARE_CONTAINER: React.CSSProperties = {
 };
 
 export function showChatToast(props: Omit<ChatToastProps, 'onClose'>): void {
-  toast.custom((id) => <ChatToast {...props} onClose={() => toast.dismiss(id)} />, {
-    id: CHAT_TOAST_ID,
-    // A ping is worth reading; ordinary chatter is worth noticing.
-    duration: props.isMention ? 8000 : 4500,
-    unstyled: true,
-    style: BARE_CONTAINER,
-  });
+  clearCloseTimer();
+  toast.custom(
+    () => (
+      <ChatToast
+        {...props}
+        // Opening the chat is the end of the card's job, so it goes with the
+        // click. Left to its timer it never did: sonner holds a toast for as
+        // long as the pointer is over it, the click that opens chat leaves the
+        // pointer exactly there, and the card then sat on top of the composer
+        // it had just revealed, still offering to "Open chat".
+        onOpen={() => {
+          dismissChatToast();
+          props.onOpen();
+        }}
+        onClose={dismissChatToast}
+      />
+    ),
+    {
+      id: CHAT_TOAST_ID,
+      // Timed by closeTimer below, not by sonner - see there.
+      duration: Infinity,
+      unstyled: true,
+      style: BARE_CONTAINER,
+      // The docked panel is one narrow column whose bottom edge is the chat
+      // composer and the call controls - the two things a card down there
+      // would cover. It drops in under the tabs instead (see
+      // --toast-offset-top in tailwind.css).
+      ...(isSidebarFrame() ? { position: 'top-center' as const } : {}),
+    }
+  );
+  // A ping is worth reading; ordinary chatter is worth noticing.
+  closeTimer = setTimeout(dismissChatToast, props.isMention ? 8000 : 4500);
+}
+
+/**
+ * Take the card down, if it is up. For when the chat it points at has come on
+ * screen by some other route - the tab was clicked, the panel was reopened -
+ * and there is nothing left for it to announce.
+ */
+export function dismissChatToast(): void {
+  clearCloseTimer();
+  toast.dismiss(CHAT_TOAST_ID);
 }

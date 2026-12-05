@@ -22,12 +22,18 @@ export interface ExtensionSidebarState {
   sidebarAvailable: boolean;
   /** True while the sidebar is holding the room. */
   sidebarActive: boolean;
+  /**
+   * True once the user has left the room from the sidebar this tab handed it
+   * to. The tab must not take the room back - that would undo the leave.
+   */
+  leftViaSidebar: boolean;
 }
 
 const INITIAL: ExtensionSidebarState = {
   extensionPresent: false,
   sidebarAvailable: false,
   sidebarActive: false,
+  leftViaSidebar: false,
 };
 
 /**
@@ -87,6 +93,13 @@ export function useExtensionSidebar(): ExtensionSidebarState {
       // Playback events are the provider's business; this listener only exists
       // for the one flag above.
       onPlayerEvent: () => undefined,
+      // Only meaningful to a tab whose room is in the sidebar: any other tab is
+      // in a room of its own, which nobody just left.
+      onRoomLeft: () => {
+        if (!handedOver) return;
+        clearGoneTimer();
+        setState((prev) => ({ ...prev, leftViaSidebar: true }));
+      },
     });
 
     return () => {

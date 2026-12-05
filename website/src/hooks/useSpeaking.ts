@@ -34,7 +34,7 @@ const POLL_MS = 80;
  */
 let sharedContext: AudioContext | null = null;
 
-function audioContext(): AudioContext | null {
+export function audioContext(): AudioContext | null {
   if (typeof window === 'undefined') return null;
   const Ctor =
     window.AudioContext ??

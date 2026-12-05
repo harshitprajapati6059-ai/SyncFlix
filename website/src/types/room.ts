@@ -214,6 +214,41 @@ export interface ChatReplyRef {
   message: string;
 }
 
+/**
+ * A picture in a chat message.
+ *
+ * Only this description rides the room channel. The picture itself goes
+ * browser to browser (see services/chatMedia) and is never uploaded anywhere:
+ * each viewer fetches it from the sender by `id`. `thumb` is a few hundred
+ * bytes of blurred preview, so the bubble has its final shape and something to
+ * show from the moment the message lands.
+ */
+export interface ChatImageRef {
+  id: string;
+  /** Pixel size of the picture as sent, for laying the bubble out up front. */
+  w: number;
+  h: number;
+  /** Bytes, as sent. */
+  size: number;
+  mime: string;
+  /** Tiny data: URL preview. */
+  thumb: string;
+}
+
+/**
+ * A quick poll: one question, two to four options, one vote each.
+ *
+ * `votes` maps a userId to the index of the option they picked. Each vote is
+ * its own event carrying the resulting choice (not "toggle"), so applying one
+ * twice - the channel echoes our own - lands on the same tally.
+ */
+export interface ChatPoll {
+  options: string[];
+  votes: Record<string, number>;
+  /** Set once the person who asked has ended it. */
+  closed?: boolean;
+}
+
 export interface ChatMessage {
   id: string;
   userId: string;
@@ -237,6 +272,10 @@ export interface ChatMessage {
    * outright and never leaves the client.
    */
   deleted?: boolean;
+  /** A picture sent with (or instead of) the text. See ChatImageRef. */
+  image?: ChatImageRef | null;
+  /** A poll. `message` then holds the question, so previews and quotes read. */
+  poll?: ChatPoll | null;
   /** Written by SyncFlix AI rather than a person. */
   ai?: boolean;
   /** Shown on this client only and never sent (e.g. "AI isn't set up"). */
@@ -260,6 +299,12 @@ export type SyncEventType =
   | 'CHAT_MESSAGE'
   | 'CHAT_REACTION'
   | 'CHAT_DELETE'
+  // "Aarav is typing…" - see context/chatExtras.
+  | 'CHAT_TYPING'
+  | 'POLL_VOTE'
+  | 'POLL_CLOSE'
+  // Handshake for fetching a chat picture from its sender - services/chatMedia.
+  | 'CHAT_MEDIA_SIGNAL'
   | 'CALL_REACTION'
   // "BRB" holds - see context/roomFeatures.
   | 'PLAYBACK_HOLD'
@@ -353,6 +398,9 @@ export interface ChatMessagePayload {
   message: string;
   replyTo?: ChatReplyRef | null;
   mentions?: string[];
+  image?: ChatImageRef | null;
+  /** Options only: a poll always starts with no votes. */
+  poll?: { options: string[] } | null;
 }
 
 /**

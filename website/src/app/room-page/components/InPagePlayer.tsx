@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { AlertCircle, Play } from 'lucide-react';
+import { AlertCircle, ExternalLink, FileVideo, Play } from 'lucide-react';
 import { useRoom } from '@/context/RoomContext';
 import {
   isYouTubePlaylistOnly,
@@ -12,6 +12,7 @@ import {
   type YTPlayer,
 } from '@/services/youtube';
 import { isLocalVideoId } from '@/services/localMedia';
+import { PlayerHeader, SourceActions } from './PlayerFrame';
 
 /**
  * In-page YouTube player - the extension-free playback path.
@@ -89,7 +90,12 @@ function describePlayerError(code: number): string {
   }
 }
 
-export default function InPagePlayer() {
+interface InPagePlayerProps {
+  /** Switch this player to the other source: a file from this device. */
+  onUseFile?: () => void;
+}
+
+export default function InPagePlayer({ onUseFile }: InPagePlayerProps = {}) {
   const {
     amHost,
     hostVideo,
@@ -111,6 +117,11 @@ export default function InPagePlayer() {
   const [inputError, setInputError] = useState<string | null>(null);
   /** Set when playback was requested but the browser blocked it (mobile autoplay). */
   const [needsGesture, setNeedsGesture] = useState(false);
+  /** What the embed says it is playing, for the header. Empty until it knows. */
+  const [meta, setMeta] = useState<{ title: string; duration: number }>({
+    title: '',
+    duration: 0,
+  });
 
   const videoId = inPagePlayer.videoId;
   // The position poll and remote handler need this without being torn down and
@@ -293,6 +304,7 @@ export default function InPagePlayer() {
       cancelled = true;
       setReady(false);
       setNeedsGesture(false);
+      setMeta({ title: '', duration: 0 });
       lastTick.current = null;
       holdPaused.current = 0;
       pending.clear();
@@ -375,6 +387,17 @@ export default function InPagePlayer() {
       lastTick.current = { at: now, time };
 
       reportInPagePosition(time, playing, duration);
+
+      // The title arrives with the video's data, a moment after ready.
+      let title = '';
+      try {
+        title = p.getVideoData?.()?.title ?? '';
+      } catch {
+        /* not exposed on this build */
+      }
+      setMeta((prev) =>
+        prev.title === title && prev.duration === duration ? prev : { title, duration }
+      );
     }, TICK_MS);
 
     return () => clearInterval(interval);
@@ -540,15 +563,40 @@ export default function InPagePlayer() {
     playerRef.current?.playVideo();
   };
 
+  // What the room is on while this player holds nothing of its own: the host's
+  // file, named by the platform label it put on the room.
+  const roomOnFile = isLocalVideoId(hostVideo.videoId);
+  const roomFileTitle = playbackState.platform?.startsWith('Local file - ')
+    ? playbackState.platform.slice('Local file - '.length)
+    : null;
+
+  /** Take the room off its video, back to an empty player. Host only. */
+  const removeVideo = () => {
+    // Both in one batch: the room is taken off the video in the same render
+    // the player lets go of it, so nothing reloads it.
+    clearRoomVideo();
+    setInPageVideo(null);
+  };
+
   // The host is on a file from their device - nothing this embed can show.
   if (hostOnLocalFile) {
     return (
       <div className="px-4 sm:px-5 pt-2">
         <div className="rounded-xl border border-border bg-card p-4">
           <p className="text-xs text-muted-foreground">
-            The host is playing a video file from their device. Switch to “File on this device”
-            above and pick your own copy of it to watch along.
+            The host is playing a video file{roomFileTitle ? ` ("${roomFileTitle}")` : ''} from
+            their device. It streams to you from them - no file needed on your side.
           </p>
+          {onUseFile && (
+            <button
+              type="button"
+              onClick={onUseFile}
+              className="mt-3 w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-primary text-primary-foreground text-sm font-semibold hover:opacity-90 transition-opacity"
+            >
+              <FileVideo size={15} />
+              Watch the host&rsquo;s file
+            </button>
+          )}
         </div>
       </div>
     );
@@ -562,6 +610,35 @@ export default function InPagePlayer() {
         <div className="rounded-xl border border-border bg-card p-4">
           {amHost ? (
             <>
+              {roomOnFile && (
+                <div className="mb-3 px-3 py-2 rounded-lg border border-[var(--status-warning)]/40 bg-[var(--status-warning)]/5">
+                  <p className="text-[11px] leading-snug text-muted-foreground">
+                    <span className="font-semibold text-foreground">
+                      The room is still playing {roomFileTitle ? `"${roomFileTitle}"` : 'your file'}
+                      .
+                    </span>{' '}
+                    Loading a link here replaces it for everyone.
+                  </p>
+                  <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1">
+                    {onUseFile && (
+                      <button
+                        type="button"
+                        onClick={onUseFile}
+                        className="text-[11px] font-semibold text-primary hover:underline underline-offset-2"
+                      >
+                        Back to the file
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={clearRoomVideo}
+                      className="text-[11px] text-muted-foreground hover:text-foreground transition-colors"
+                    >
+                      Stop it for everyone
+                    </button>
+                  </div>
+                </div>
+              )}
               <p className="text-xs text-muted-foreground mb-3">
                 Paste a YouTube link to play it for everyone in the room.
               </p>
@@ -591,6 +668,19 @@ export default function InPagePlayer() {
                   {inputError}
                 </p>
               )}
+              {onUseFile && !roomOnFile && (
+                <p className="mt-3 text-[11px] text-muted-foreground">
+                  Or{' '}
+                  <button
+                    type="button"
+                    onClick={onUseFile}
+                    className="font-semibold text-foreground hover:text-primary transition-colors underline underline-offset-2 decoration-border"
+                  >
+                    play a video file from this device
+                  </button>{' '}
+                  - it streams straight to everyone, nothing is uploaded.
+                </p>
+              )}
             </>
           ) : (
             <p className="text-xs text-muted-foreground">
@@ -604,73 +694,97 @@ export default function InPagePlayer() {
 
   return (
     <div className="px-4 sm:px-5 pt-2 shrink-0">
-      <div className="relative rounded-xl overflow-hidden border border-border bg-black aspect-video">
-        {/*
-          The IFrame API *replaces* the node it's given with its own <iframe>,
-          so the mount point is keyed on videoId: without that, switching videos
-          would rebuild the player into a div React had long since detached, and
-          the video area would go permanently black. The child selector styles
-          the iframe the API leaves behind in its place.
-        */}
-        <div className="absolute inset-0 [&>iframe]:absolute [&>iframe]:inset-0 [&>iframe]:w-full [&>iframe]:h-full">
-          <div key={videoId} ref={mountRef} />
-        </div>
-
-        {error && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 p-4 text-center bg-card">
-            <AlertCircle size={20} className="text-[var(--status-error)]" />
-            <p className="text-xs text-muted-foreground">{error}</p>
+      <div className="player-card">
+        <PlayerHeader
+          icon={<YouTubeGlyph />}
+          title={meta.title || 'YouTube video'}
+          titleText={meta.title || youTubeWatchUrl(videoId)}
+          duration={meta.duration}
+          extra={
             <a
               href={youTubeWatchUrl(videoId)}
               target="_blank"
               rel="noreferrer"
-              className="text-xs text-primary underline"
+              aria-label="Open on YouTube"
+              title="Open on YouTube"
+              className="tap-44 hidden sm:inline-flex shrink-0 h-8 w-8 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground transition-colors"
             >
-              Open on YouTube
+              <ExternalLink size={15} />
             </a>
+          }
+          onClose={amHost ? removeVideo : undefined}
+          closeLabel="Remove video for everyone"
+        />
+        <div className="relative bg-black aspect-video md:max-h-[calc(100dvh-18rem)] md:min-h-[12rem] md:mx-auto">
+          {/*
+            The IFrame API *replaces* the node it's given with its own <iframe>,
+            so the mount point is keyed on videoId: without that, switching videos
+            would rebuild the player into a div React had long since detached, and
+            the video area would go permanently black. The child selector styles
+            the iframe the API leaves behind in its place.
+          */}
+          <div className="absolute inset-0 [&>iframe]:absolute [&>iframe]:inset-0 [&>iframe]:w-full [&>iframe]:h-full">
+            <div key={videoId} ref={mountRef} />
           </div>
-        )}
 
-        {needsGesture && !error && (
-          <button
-            type="button"
-            onClick={tapToPlay}
-            className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/70 backdrop-blur-sm"
-          >
-            <Play size={28} className="text-primary" />
-            <span className="text-xs font-semibold">Tap to join playback</span>
-            <span className="text-[10px] text-muted-foreground px-6 text-center">
-              Your browser needs a tap before it will start the video
-            </span>
-          </button>
-        )}
+          {error && (
+            <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 p-4 text-center bg-card">
+              <AlertCircle size={20} className="text-[var(--status-error)]" />
+              <p className="text-xs text-muted-foreground">{error}</p>
+              <a
+                href={youTubeWatchUrl(videoId)}
+                target="_blank"
+                rel="noreferrer"
+                className="text-xs text-primary underline"
+              >
+                Open on YouTube
+              </a>
+            </div>
+          )}
+
+          {needsGesture && !error && (
+            <button
+              type="button"
+              onClick={tapToPlay}
+              className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/70 backdrop-blur-sm"
+            >
+              <Play size={28} className="text-primary" />
+              <span className="text-xs font-semibold">Tap to join playback</span>
+              <span className="text-[10px] text-muted-foreground px-6 text-center">
+                Your browser needs a tap before it will start the video
+              </span>
+            </button>
+          )}
+        </div>
       </div>
 
-      <div className="flex items-center justify-between flex-wrap gap-x-3 gap-y-1 mt-2">
-        {/* A freshly loaded video sits cued: browsers won't let us start it
-            without a gesture, and there's nothing on the player itself saying
-            that the first press is what starts the room. */}
-        {amHost && !playbackState.playing && !error ? (
-          <p className="text-xs text-primary">Press play to start it for everyone</p>
-        ) : (
-          <span />
-        )}
-
-        {amHost && (
-          <button
-            type="button"
-            onClick={() => {
-              // Both in one batch: the room is taken off the video in the same
-              // render the player lets go of it, so nothing reloads it.
-              clearRoomVideo();
-              setInPageVideo(null);
-            }}
-            className="text-xs text-muted-foreground hover:text-foreground transition-colors shrink-0"
-          >
-            Change video
-          </button>
-        )}
-      </div>
+      {amHost ? (
+        <SourceActions
+          // A freshly loaded video sits cued: browsers won't let us start it
+          // without a gesture, and there's nothing on the player itself saying
+          // that the first press is what starts the room.
+          hint={
+            !playbackState.playing && !error ? (
+              <span className="text-primary">Press play to start it for everyone</span>
+            ) : null
+          }
+          switchLabel="Play a file instead"
+          // The YouTube video keeps playing for the room until a file is
+          // picked - switching is not removing.
+          onSwitch={() => onUseFile?.()}
+          onRemove={removeVideo}
+        />
+      ) : null}
     </div>
+  );
+}
+
+/** YouTube's mark, drawn rather than imported - lucide's is deprecated. */
+function YouTubeGlyph() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+      <rect x="1.5" y="4.5" width="21" height="15" rx="4.5" fill="#ff0033" />
+      <path d="M10 9v6l5.2-3z" fill="#fff" />
+    </svg>
   );
 }

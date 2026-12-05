@@ -19,7 +19,6 @@ import EventLogPanel from './EventLogPanel';
 import ChatPanel from './ChatPanel';
 import { HoldBar } from '@/components/HoldBar';
 import ExtensionPanel from './ExtensionPanel';
-import WatchModePanel from './WatchModePanel';
 import InPagePlayer from './InPagePlayer';
 import LocalFilePlayer from './LocalFilePlayer';
 import VideoCallPanel from './VideoCallPanel';
@@ -97,7 +96,7 @@ export default function RoomLayout() {
   // The call taking over the whole room area, for when the point of the session
   // is the call rather than the video being watched alongside it.
   const [callMaximized, setCallMaximized] = useState(false);
-  const { extensionState, hostVideo, videoCallState } = useRoom();
+  const { extensionState, hostVideo, videoCallState, users } = useRoom();
 
   // A viewer's source follows the host's. Each source can only ever play what
   // it was built for, so a viewer left on the other one sees nothing at all
@@ -249,6 +248,10 @@ export default function RoomLayout() {
     id,
     label: TAB_LABEL[id],
     color: TAB_COLOR[id],
+    // How many are here, on the tab itself: it is the one fact about the list
+    // worth knowing without opening it, and it used to cost the panel a
+    // heading row of its own.
+    count: id === 'users' ? users.filter((u) => u.connected).length : undefined,
     badge: tabBadge(id, false, rightTab === id),
   }));
 
@@ -302,87 +305,110 @@ export default function RoomLayout() {
           inert={isPhoneWidth && tab !== 'playback'}
           className="pane-mobile flex flex-col flex-1 min-w-0 min-h-0 overflow-hidden md:border-r border-border"
         >
-          <div className="flex-1 min-h-0 overflow-y-auto scrollbar-thin">
+          {/* `relative` so anything absolutely positioned inside the column is
+              laid out against it and clipped by its scroll, rather than
+              escaping to the page and making the document itself scroll. */}
+          <div className="relative flex-1 min-h-0 overflow-y-auto scrollbar-thin">
+            {/* Desktop: the extension's status is in the header, so all that is
+                left to say here is what needs doing about it, if anything. */}
+            {!isPhoneWidth && <ExtensionPanel variant="notices" />}
+
             {canWatchHere && (
               <div className="px-4 sm:px-5 pt-4">
-                <button
-                  type="button"
-                  onClick={() => setWatchHereOpen((open) => !open)}
-                  aria-expanded={watchHereOpen}
-                  className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl border text-left transition-colors ${
+                {/* One row for opening the player and choosing its source. The
+                    toggle and the switch are siblings rather than one inside
+                    the other - a button cannot hold buttons - and the row is
+                    what carries the card's border. */}
+                <div
+                  className={`flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-2.5 rounded-xl border transition-colors ${
                     watchHereOpen
-                      ? 'border-primary/40 bg-primary/5'
-                      : 'border-border bg-card hover:border-primary/40'
+                      ? 'border-[var(--status-synced)]/20 bg-[var(--status-synced-bg)]'
+                      : 'border-border bg-card hover:border-muted-foreground'
                   }`}
                 >
-                  <MonitorPlay size={16} className="text-primary shrink-0" />
-                  <span className="flex-1 min-w-0">
-                    <span className="block text-sm font-semibold">Watch here</span>
-                    <span className="block text-[11px] leading-snug text-muted-foreground">
-                      {watchHereOpen
-                        ? 'Playing inside this room. Close it to watch elsewhere.'
-                        : hostIsPlaying
-                          ? 'A video is playing in this room. Open the player to join in.'
-                          : 'Play a YouTube link or a file from your device, no extension needed.'}
+                  <button
+                    type="button"
+                    onClick={() => setWatchHereOpen((open) => !open)}
+                    aria-expanded={watchHereOpen}
+                    className="flex flex-1 min-w-0 items-center gap-3 py-0.5 text-left"
+                  >
+                    <MonitorPlay size={16} className="text-primary shrink-0" />
+                    <span className="flex-1 min-w-0">
+                      <span className="block text-sm font-semibold">Watch here</span>
+                      <span className="block text-[11px] leading-snug text-muted-foreground">
+                        {watchHereOpen
+                          ? 'Playing inside this room. Close it to watch elsewhere.'
+                          : hostIsPlaying
+                            ? 'A video is playing in this room. Open the player to join in.'
+                            : 'Play a YouTube link or a file from your device, no extension needed.'}
+                      </span>
                     </span>
-                  </span>
-                  {!watchHereOpen && hostIsPlaying && (
-                    <span className="h-2 w-2 rounded-full bg-primary shrink-0 animate-pulse" />
+                    {!watchHereOpen && hostIsPlaying && (
+                      <span className="h-2 w-2 rounded-full bg-primary shrink-0 animate-pulse" />
+                    )}
+                  </button>
+
+                  {/* Source switch. Two equal choices, so a segmented control
+                      rather than a menu. Beside the title where there is room,
+                      on a line of its own on a phone. */}
+                  {showInPagePlayer && (
+                    <div
+                      role="group"
+                      aria-label="Where to play from"
+                      className="order-last sm:order-none flex w-full sm:w-auto p-1 gap-1 rounded-lg border border-border bg-background"
+                    >
+                      {[
+                        { id: 'youtube' as const, label: 'YouTube link' },
+                        { id: 'local' as const, label: 'Video file' },
+                      ].map((option) => (
+                        // Toggle buttons rather than ARIA tabs: a tablist promises
+                        // arrow-key movement and a tabpanel, and this has neither.
+                        <button
+                          key={option.id}
+                          type="button"
+                          aria-pressed={watchSource === option.id}
+                          onClick={() => setWatchSource(option.id)}
+                          className={`flex-1 sm:flex-none min-w-0 px-3 py-2 sm:py-1.5 rounded-md text-xs font-semibold truncate transition-colors ${
+                            watchSource === option.id
+                              ? 'bg-primary text-primary-foreground'
+                              : 'text-muted-foreground hover:text-foreground'
+                          }`}
+                        >
+                          {option.label}
+                        </button>
+                      ))}
+                    </div>
                   )}
-                  {watchHereOpen ? (
-                    <ChevronUp size={16} className="text-muted-foreground shrink-0" />
-                  ) : (
-                    <ChevronDown size={16} className="text-muted-foreground shrink-0" />
-                  )}
-                </button>
+
+                  {/* The same toggle as the title, for the pointer only: the
+                      title button already says it to a keyboard or a reader. */}
+                  <button
+                    type="button"
+                    tabIndex={-1}
+                    aria-hidden="true"
+                    onClick={() => setWatchHereOpen((open) => !open)}
+                    className="tap-44 p-1 rounded-md text-muted-foreground hover:text-foreground shrink-0"
+                  >
+                    {watchHereOpen ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+                  </button>
+                </div>
               </div>
             )}
 
-            <WatchModePanel />
-            {showInPagePlayer && (
-              <>
-                {/* Source switch. Two equal choices, so a segmented control
-                    rather than a menu - and it stays out of the way once the
-                    player below it is holding something. */}
-                <div className="px-4 sm:px-5 pt-3">
-                  <div
-                    role="group"
-                    aria-label="Where to play from"
-                    className="flex p-1 gap-1 rounded-xl border border-border bg-card"
-                  >
-                    {[
-                      { id: 'youtube' as const, label: 'YouTube link' },
-                      { id: 'local' as const, label: 'Video file' },
-                    ].map((option) => (
-                      // Toggle buttons rather than ARIA tabs: a tablist promises
-                      // arrow-key movement and a tabpanel, and this has neither.
-                      <button
-                        key={option.id}
-                        type="button"
-                        aria-pressed={watchSource === option.id}
-                        onClick={() => setWatchSource(option.id)}
-                        className={`flex-1 min-w-0 px-3 py-2 rounded-lg text-xs font-semibold truncate transition-colors ${
-                          watchSource === option.id
-                            ? 'bg-primary text-primary-foreground'
-                            : 'text-muted-foreground hover:text-foreground'
-                        }`}
-                      >
-                        {option.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {/* Only ever one of them is mounted. Both claim the room's
-                    local playback clock, and two live players would fight over
-                    it - the position sampler is a single slot. */}
-                {watchSource === 'youtube' ? <InPagePlayer /> : <LocalFilePlayer />}
-              </>
-            )}
-            <PlaybackPanel />
+            {/* Only ever one of them is mounted. Both claim the room's local
+                playback clock, and two live players would fight over it - the
+                position sampler is a single slot. */}
+            {showInPagePlayer &&
+              (watchSource === 'youtube' ? (
+                <InPagePlayer onUseFile={() => setWatchSource('local')} />
+              ) : (
+                <LocalFilePlayer onUseYouTube={() => setWatchSource('youtube')} />
+              ))}
+            <PlaybackPanel playerOpen={showInPagePlayer} />
           </div>
 
-          <ExtensionPanel />
+          {/* Phone: no room for it in the header, so the status keeps its strip. */}
+          {isPhoneWidth && <ExtensionPanel />}
         </div>
 
         {/* Right column: tabbed panel.

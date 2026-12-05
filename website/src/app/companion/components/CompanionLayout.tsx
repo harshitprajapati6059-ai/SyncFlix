@@ -13,7 +13,7 @@
  * above it).
  */
 
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { PanelRightClose, X } from 'lucide-react';
 import SyncLogo from '@/components/ui/SyncLogo';
 import ConnectionDot from '@/components/ui/ConnectionDot';
@@ -23,7 +23,13 @@ import VideoCallPanel from '@/app/room-page/components/VideoCallPanel';
 import { useRoom } from '@/context/RoomContext';
 import { HoldBar } from '@/components/HoldBar';
 import { useChatNotifications } from '@/hooks/useChatNotifications';
-import { collapseSidebar, closeSidebar } from '@/services/sidebarFrame';
+import {
+  collapseSidebar,
+  closeSidebar,
+  onSidebarVisibility,
+  reportSidebarUnread,
+} from '@/services/sidebarFrame';
+import { useKeyboardViewport } from '@/hooks/useKeyboardViewport';
 
 type Tab = 'call' | 'chat' | 'people';
 
@@ -36,18 +42,31 @@ const TABS: { id: Tab; label: string }[] = [
 export default function CompanionLayout() {
   const [tab, setTab] = useState<Tab>('call');
   const { room, connectionStatus, videoCallState, users, leaveRoom } = useRoom();
+  useKeyboardViewport();
+
+  // Whether the panel is on screen, or collapsed to its pill. Only the
+  // extension knows - see onSidebarVisibility.
+  const [panelVisible, setPanelVisible] = useState(true);
+  useEffect(() => onSidebarVisibility(setPanelVisible), []);
 
   const openChat = useCallback(() => setTab('chat'), []);
   const { unreadCount, unreadMentions } = useChatNotifications({
     chatOpen: tab === 'chat',
     onOpenChat: openChat,
+    surfaceVisible: panelVisible,
   });
+
+  // The pill a collapsed panel leaves behind shows this count; it is the only
+  // sign of the room on screen while the panel is away.
+  useEffect(() => {
+    reportSidebarUnread(unreadCount, unreadMentions);
+  }, [unreadCount, unreadMentions]);
 
   // Closing the panel is leaving: the frame is torn down with it, so the room
   // is told on the way out rather than being left to time the presence out.
   const handleClose = useCallback(() => {
     leaveRoom();
-    closeSidebar();
+    closeSidebar(true);
   }, [leaveRoom]);
 
   const peopleCount = users.length;
@@ -78,8 +97,10 @@ export default function CompanionLayout() {
   };
 
   return (
-    <div className="flex flex-col h-dvh bg-background text-foreground overflow-hidden">
-      <HoldBar topClassName="top-14" />
+    <div
+      data-companion-panel
+      className="app-viewport flex flex-col bg-background text-foreground overflow-hidden"
+    >
       <header className="flex items-center gap-2 px-3 py-2.5 border-b border-border bg-card shrink-0">
         <SyncLogo size={20} />
         <code className="font-mono text-xs font-semibold tracking-widest bg-muted px-1.5 py-0.5 rounded">
@@ -123,6 +144,10 @@ export default function CompanionLayout() {
           </button>
         ))}
       </nav>
+
+      {/* In the flow, under the tabs: floating, it sat on top of them for as
+          long as someone was away. See HoldBar's `inline`. */}
+      <HoldBar inline />
 
       <div className="flex-1 min-h-0 overflow-hidden">
         {tab === 'call' && <VideoCallPanel docked />}

@@ -86,65 +86,62 @@ export default function WatchModePanel() {
   const localRoom = roomIsOnLocalAddress();
 
   return (
-    <div className="px-4 sm:px-5 pt-4">
-      <div className="rounded-xl border border-border bg-card overflow-hidden">
-        <div className="flex items-start gap-3 px-4 py-3">
-          <PanelRight size={16} className="text-primary shrink-0 mt-0.5" />
-          <div className="flex-1 min-w-0">
+    // A row of the Room settings card (see PlaybackPanel), not a card of its
+    // own: the card around it supplies the border and the divider.
+    <div>
+      <div className="flex items-center flex-wrap gap-x-3 gap-y-2 px-4 sm:px-5 py-3">
+        <div className="flex flex-1 items-center gap-3 min-w-[14rem]">
+          <div className="w-9 h-9 rounded-lg bg-muted flex items-center justify-center shrink-0">
+            <PanelRight size={15} className="text-primary" />
+          </div>
+          <div className="min-w-0">
             <p className="text-sm font-semibold text-foreground">Watch mode</p>
             <p className="text-[11px] leading-snug text-muted-foreground">
               {canDock
-                ? 'Shrink the video page and dock this room beside it - call, chat and reactions, all in one tab.'
+                ? `Dock this room beside the video - call, chat and reactions in one tab. ${
+                    videoCallState.inCall ? 'Your call moves with it, and this' : 'This'
+                  } tab steps out so you don’t join twice.`
                 : 'Open your video in another tab, then come back to dock this room beside it.'}
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-2 px-4 pb-3">
-          {canDock ? (
-            <button
-              onClick={handOver}
-              className="btn-primary inline-flex items-center gap-2 !px-3.5 !py-2 text-xs"
+        {canDock ? (
+          <button
+            onClick={handOver}
+            className="btn-primary inline-flex items-center gap-2 !px-3.5 !py-2 text-xs shrink-0"
+          >
+            <PanelRight size={13} />
+            Move to sidebar
+          </button>
+        ) : (
+          hostVideo.videoUrl && (
+            <a
+              href={hostVideo.videoUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="btn-primary inline-flex items-center gap-2 !px-3.5 !py-2 text-xs shrink-0"
             >
-              <PanelRight size={13} />
-              Move to sidebar
-            </button>
-          ) : (
-            hostVideo.videoUrl && (
-              <a
-                href={hostVideo.videoUrl}
-                target="_blank"
-                rel="noreferrer"
-                className="btn-primary inline-flex items-center gap-2 !px-3.5 !py-2 text-xs"
-              >
-                <ExternalLink size={13} />
-                Open the room’s video
-              </a>
-            )
-          )}
-          {canDock && (
-            <span className="text-[10px] text-muted-foreground">
-              {videoCallState.inCall
-                ? 'Your call moves with it - this tab steps out so you don’t join twice.'
-                : 'This tab steps out so you don’t join twice.'}
-            </span>
-          )}
-        </div>
-
-        {canDock && localRoom && (
-          <div className="mx-4 mb-3 px-3 py-2 rounded-lg border border-[var(--status-warning)]/40 bg-[var(--status-warning)]/5">
-            <p className="text-[11px] leading-snug text-muted-foreground">
-              <span className="font-semibold text-foreground">
-                Watch mode won’t open from{' '}
-                {typeof window !== 'undefined' ? window.location.host : ''}.
-              </span>{' '}
-              A streaming site isn’t allowed to load a panel from a local address, so the panel
-              comes up empty. Serve this room from a public https address - a dev tunnel is enough -
-              and dock it from there.
-            </p>
-          </div>
+              <ExternalLink size={13} />
+              Open the room’s video
+            </a>
+          )
         )}
       </div>
+
+      {canDock && localRoom && (
+        <div className="mx-4 sm:mx-5 mb-3 px-3 py-2 rounded-lg border border-[var(--status-warning)]/40 bg-[var(--status-warning)]/5">
+          <p className="text-[11px] leading-snug text-muted-foreground">
+            <span className="font-semibold text-foreground">
+              Watch mode won’t open from {typeof window !== 'undefined' ? window.location.host : ''}
+              .
+            </span>{' '}
+            A streaming site isn’t allowed to load a panel from a local address, so the panel comes
+            up empty. Serve this room from a public https address - a dev tunnel is enough - and
+            dock it from there.
+          </p>
+        </div>
+      )}
     </div>
   );
 }

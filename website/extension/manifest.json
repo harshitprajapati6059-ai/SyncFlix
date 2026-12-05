@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "SyncFlix",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "minimum_chrome_version": "114",
   "description": "Synchronizes video playback with your SyncFlix watch-party room.",
   "background": {
@@ -72,6 +72,14 @@
       "32": "icons/icon32.png",
       "48": "icons/icon48.png",
       "128": "icons/icon128.png"
+    }
+  },
+  "commands": {
+    "toggle-sidebar": {
+      "suggested_key": {
+        "default": "Alt+Shift+S"
+      },
+      "description": "Show or hide the SyncFlix sidebar"
     }
   },
   "permissions": ["storage"]

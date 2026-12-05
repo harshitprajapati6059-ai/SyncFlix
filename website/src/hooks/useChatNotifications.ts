@@ -20,7 +20,8 @@ import { useEffect, useRef, useState } from 'react';
 import { useRoom } from '@/context/RoomContext';
 import { mentionsUser } from '@/utils/mentions';
 import { showChatNotification } from '@/services/notifications';
-import { showChatToast } from '@/components/ChatToast';
+import { dismissChatToast, showChatToast } from '@/components/ChatToast';
+import { chatPreviewText } from '@/utils/chatPreview';
 
 /** How much of a message a toast or notification shows. */
 const PREVIEW_LENGTH = 90;
@@ -37,6 +38,14 @@ interface Options {
   chatOpen: boolean;
   /** Bring the chat tab to the front. Wired to the toast's action button. */
   onOpenChat: () => void;
+  /**
+   * False while the whole surface is put away - the docked panel collapsed to
+   * its pill. The document is still "visible" as far as the browser knows, so
+   * this is the only way to learn nobody can see it: messages then count as
+   * unread whatever tab is showing, and no toast is raised into a panel that
+   * is off screen. Defaults to true.
+   */
+  surfaceVisible?: boolean;
 }
 
 function preview(message: string): string {
@@ -44,7 +53,11 @@ function preview(message: string): string {
   return flat.length > PREVIEW_LENGTH ? `${flat.slice(0, PREVIEW_LENGTH - 1)}…` : flat;
 }
 
-export function useChatNotifications({ chatOpen, onOpenChat }: Options): ChatNotifications {
+export function useChatNotifications({
+  chatOpen,
+  onOpenChat,
+  surfaceVisible = true,
+}: Options): ChatNotifications {
   const { chatMessages, currentUser } = useRoom();
   const myId = currentUser?.userId;
 
@@ -69,8 +82,9 @@ export function useChatNotifications({ chatOpen, onOpenChat }: Options): ChatNot
     return () => document.removeEventListener('visibilitychange', sync);
   }, []);
 
-  // "You can see the chat" needs both: the panel showing *and* the tab in front.
-  const chatVisible = chatOpen && tabVisible;
+  // "You can see the chat" needs all three: the chat tab showing, the surface
+  // it lives on being on screen, *and* the browser tab in front.
+  const chatVisible = chatOpen && surfaceVisible && tabVisible;
 
   // ─── Announce whatever just arrived ────────────────────────────────────────
   useEffect(() => {
@@ -96,7 +110,7 @@ export function useChatNotifications({ chatOpen, onOpenChat }: Options): ChatNot
     // A ping outranks whatever else came in alongside it.
     const isMention = mentioned.length > 0;
     const latest = isMention ? mentioned[mentioned.length - 1] : incoming[incoming.length - 1];
-    const body = preview(latest.message);
+    const body = preview(chatPreviewText(latest));
 
     if (!tabVisible) {
       showChatNotification(
@@ -105,6 +119,9 @@ export function useChatNotifications({ chatOpen, onOpenChat }: Options): ChatNot
       );
       return;
     }
+    // Put away: the count is what gets shown (on the launcher pill), and a
+    // toast would be raised where nobody is looking.
+    if (!surfaceVisible) return;
 
     showChatToast({
       username: latest.username,
@@ -114,13 +131,16 @@ export function useChatNotifications({ chatOpen, onOpenChat }: Options): ChatNot
       extraCount: Math.max(0, unreadRef.current - 1),
       onOpen: () => onOpenChatRef.current(),
     });
-  }, [chatMessages, chatVisible, tabVisible, myId]);
+  }, [chatMessages, chatVisible, tabVisible, surfaceVisible, myId]);
 
   // ─── Clear once the chat is actually on screen ─────────────────────────────
   // Re-runs on every new message too, so messages arriving while you're reading
   // never accumulate a badge you'd have to dismiss.
   useEffect(() => {
     if (!chatVisible) return;
+    // Whatever was announcing a message has been overtaken by the message
+    // itself being on screen.
+    dismissChatToast();
     processedRef.current = chatMessages.length;
     unreadRef.current = 0;
     setUnreadCount(0);

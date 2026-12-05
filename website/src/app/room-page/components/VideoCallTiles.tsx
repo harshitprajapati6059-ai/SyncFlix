@@ -9,7 +9,7 @@
  * same pieces, so none of them can drift into a separate implementation.
  */
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Video,
   VideoOff,
@@ -22,6 +22,7 @@ import {
   Pin,
   PinOff,
   Plus,
+  Volume1,
   Volume2,
   VolumeX,
   MonitorUp,
@@ -517,15 +518,108 @@ function useSlowConnect(status: PeerConnectionStatus | undefined): boolean {
   return slow;
 }
 
+/**
+ * How loud one person is, for you only.
+ *
+ * Drawn inside the tile rather than portaled out of it: the call is also shown
+ * in a picture-in-picture window, which is a second document, and a portal to
+ * the main document's body would open the panel in the wrong window.
+ */
+function TileVolumePanel({
+  username,
+  volume,
+  muted,
+  onVolume,
+  onToggleMuted,
+  onClose,
+}: {
+  username: string;
+  volume: number;
+  muted: boolean;
+  onVolume: (volume: number) => void;
+  onToggleMuted: () => void;
+  onClose: () => void;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  const shown = muted ? 0 : Math.round(volume * 100);
+
+  useEffect(() => {
+    const el = ref.current;
+    const doc = el?.ownerDocument;
+    if (!el || !doc) return;
+    const onDown = (e: Event) => {
+      const target = e.target as Element | null;
+      if (!target || el.contains(target)) return;
+      // The button that opened it closes it itself; treating that press as
+      // "outside" would close it here and reopen it on the click.
+      if (el.parentElement?.contains(target) && target.closest?.('[data-volume-toggle]')) return;
+      onClose();
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    doc.addEventListener('pointerdown', onDown, true);
+    doc.addEventListener('keydown', onKey);
+    return () => {
+      doc.removeEventListener('pointerdown', onDown, true);
+      doc.removeEventListener('keydown', onKey);
+    };
+  }, [onClose]);
+
+  const muteLabel = shown === 0 ? `Unmute ${username} for you` : `Mute ${username} for you`;
+
+  return (
+    <div
+      ref={ref}
+      role="group"
+      aria-label={`Volume for ${username}`}
+      // Same reason as TileButton: none of this is a tap on the video behind.
+      onClick={(e) => e.stopPropagation()}
+      className="absolute top-10 right-1.5 z-10 flex max-w-[calc(100%-0.75rem)] items-center gap-2 rounded-lg bg-black/75 px-2 py-1.5 text-white shadow-lg backdrop-blur-sm"
+    >
+      <button
+        type="button"
+        onClick={onToggleMuted}
+        title={muteLabel}
+        aria-label={muteLabel}
+        aria-pressed={shown === 0}
+        className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-md transition-colors ${
+          shown === 0 ? 'bg-primary text-primary-foreground' : 'hover:bg-white/15'
+        }`}
+      >
+        {shown === 0 ? <VolumeX size={13} /> : <Volume2 size={13} />}
+      </button>
+      <input
+        type="range"
+        min={0}
+        max={100}
+        step={1}
+        value={shown}
+        onChange={(e) => onVolume(Number(e.target.value) / 100)}
+        aria-label={`Volume for ${username}`}
+        aria-valuetext={`${shown}%`}
+        className="volume-range w-24 min-w-0"
+        style={{ ['--fill' as string]: `${shown}%` }}
+      />
+      <span className="w-8 shrink-0 text-right text-[10px] font-semibold font-mono-data tabular-nums">
+        {shown}%
+      </span>
+    </div>
+  );
+}
+
 function TileButton({
   onClick,
   title,
   active,
+  expanded,
   children,
 }: {
   onClick: () => void;
   title: string;
   active?: boolean;
+  /** Set on a button that opens a panel; also marks it for the panel's outside-click test. */
+  expanded?: boolean;
   children: React.ReactNode;
 }) {
   return (
@@ -538,6 +632,8 @@ function TileButton({
       }}
       title={title}
       aria-label={title}
+      aria-expanded={expanded}
+      data-volume-toggle={expanded === undefined ? undefined : ''}
       className={`w-7 h-7 rounded-md flex items-center justify-center backdrop-blur-sm transition-colors ${
         active ? 'bg-primary text-primary-foreground' : 'bg-black/55 text-white hover:bg-black/75'
       }`}
@@ -579,13 +675,25 @@ export function RemoteTile({
   const videoRef = useRef<HTMLVideoElement>(null);
   const boxRef = useRef<HTMLDivElement>(null);
   const box = useElementSize(boxRef);
-  const { pinnedUserId, togglePinnedUser, mutedUserIds, toggleUserMuted } = useRoom();
+  const {
+    pinnedUserId,
+    togglePinnedUser,
+    mutedUserIds,
+    toggleUserMuted,
+    userVolumes,
+    setUserVolume,
+  } = useRoom();
+  const [volumeOpen, setVolumeOpen] = useState(false);
+  const closeVolume = useCallback(() => setVolumeOpen(false), []);
   useAttachStream(videoRef, stream ?? null);
   const aspect = useVideoAspect(videoRef, stream);
   const stage = variant === 'stage';
 
   const pinned = pinnedUserId === userId;
-  const silenced = mutedUserIds.includes(userId);
+  const volume = userVolumes[userId] ?? 1;
+  const hardMuted = mutedUserIds.includes(userId);
+  // Turned all the way down is, to the ear, the same thing as muted.
+  const silenced = hardMuted || volume === 0;
 
   const slowConnect = useSlowConnect(connectionStatus);
 
@@ -632,13 +740,26 @@ export function RemoteTile({
           face they are attached to. Those tiles are reached by pinning someone
           first, which makes them the tile that has room for its own controls. */}
       {!isThumbnail(box) && (
-        <div className="absolute top-1.5 right-1.5 flex items-center gap-1 opacity-100 md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100 transition-opacity">
+        <div
+          className={`absolute top-1.5 right-1.5 z-10 flex items-center gap-1 opacity-100 transition-opacity ${
+            // Held on screen while the slider is open, so it does not vanish
+            // the moment the pointer drifts off the tile mid-drag.
+            volumeOpen ? '' : 'md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100'
+          }`}
+        >
           <TileButton
-            onClick={() => toggleUserMuted(userId)}
-            title={silenced ? `Unmute ${username} for you` : `Mute ${username} for you`}
-            active={silenced}
+            onClick={() => setVolumeOpen((open) => !open)}
+            title={`Volume for ${username} (only you hear the change)`}
+            active={silenced || volume < 1 || volumeOpen}
+            expanded={volumeOpen}
           >
-            {silenced ? <VolumeX size={13} /> : <Volume2 size={13} />}
+            {silenced ? (
+              <VolumeX size={13} />
+            ) : volume < 0.5 ? (
+              <Volume1 size={13} />
+            ) : (
+              <Volume2 size={13} />
+            )}
           </TileButton>
           <TileButton
             onClick={() => togglePinnedUser(userId)}
@@ -648,6 +769,31 @@ export function RemoteTile({
             {pinned ? <PinOff size={13} /> : <Pin size={13} />}
           </TileButton>
         </div>
+      )}
+
+      {volumeOpen && !isThumbnail(box) && (
+        <TileVolumePanel
+          username={username}
+          volume={volume}
+          muted={hardMuted}
+          onVolume={(next) => {
+            setUserVolume(userId, next);
+            // Dragging the slider up is asking to hear them again.
+            if (hardMuted && next > 0) toggleUserMuted(userId);
+          }}
+          onToggleMuted={() => {
+            if (hardMuted) {
+              toggleUserMuted(userId);
+              // Unmuting someone left at zero would still be silence.
+              if (volume === 0) setUserVolume(userId, 1);
+            } else if (volume === 0) {
+              setUserVolume(userId, 1);
+            } else {
+              toggleUserMuted(userId);
+            }
+          }}
+          onClose={closeVolume}
+        />
       )}
 
       {/* The stage names whoever is on it in its own bottom bar, where the

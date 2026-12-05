@@ -83,11 +83,12 @@ interface ReceivePanelProps {
 }
 
 export function ReceivePanel({ incoming, onOwnCopy }: ReceivePanelProps) {
-  const { offer, phase, ahead, target, rate, have, map, unreachable } = incoming;
+  const { offer, phase, ahead, target, rate, have, map, unreachable, peers } = incoming;
   const host = offer.fromName || 'the host';
   const headStart = percent(ahead, target);
   const eta = formatEta(target - ahead, rate);
   const speed = formatRate(rate);
+  const hostAway = incoming.host === 'away';
 
   let headline: React.ReactNode;
   let detail: React.ReactNode;
@@ -96,6 +97,27 @@ export function ReceivePanel({ incoming, onOwnCopy }: ReceivePanelProps) {
     headline = 'One reload needed';
     detail =
       'This tab was opened in a way that keeps it from playing a stream. Reload it once and the video starts arriving by itself.';
+  } else if (hostAway && (offer.away || have > 0 || unreachable)) {
+    headline = (
+      <>
+        <AppleEmojiText text={host} size={18} /> disconnected
+      </>
+    );
+    detail =
+      have > 0 ? (
+        <>
+          Waiting for them to come back. The {percent(have, offer.size)}% already here is kept, and
+          the stream picks up from it the moment they return
+          {peers > 0
+            ? ` - meanwhile ${peers === 1 ? 'another viewer is' : `${peers} other viewers are`} sending what they have.`
+            : '.'}
+        </>
+      ) : (
+        <>
+          Waiting for them to come back - the stream starts by itself when they do. Your own copy of
+          the file will get you watching sooner.
+        </>
+      );
   } else if (phase === 'connecting') {
     headline = unreachable ? 'Still trying to connect' : 'Connecting';
     detail = unreachable ? (
@@ -117,9 +139,13 @@ export function ReceivePanel({ incoming, onOwnCopy }: ReceivePanelProps) {
         <span className="text-muted-foreground text-xl sm:text-2xl font-medium">%</span>
       </>
     );
+    const helpers =
+      peers > 0
+        ? ` ${peers === 1 ? 'Another viewer is' : `${peers} other viewers are`} helping, so ${host} sends less.`
+        : '';
     detail = eta
-      ? `Getting a head start so it plays without stopping. About ${eta} to go.`
-      : 'Getting a head start so it plays without stopping.';
+      ? `Getting a head start so it plays without stopping. About ${eta} to go.${helpers}`
+      : `Getting a head start so it plays without stopping.${helpers}`;
   }
 
   return (
@@ -140,8 +166,8 @@ export function ReceivePanel({ incoming, onOwnCopy }: ReceivePanelProps) {
         <div className="min-w-0">
           <p
             className={`font-semibold tracking-tight leading-none ${
-              phase === 'buffering' ? 'text-3xl sm:text-5xl' : 'text-lg sm:text-2xl'
-            }`}
+              phase === 'buffering' && !hostAway ? 'text-3xl sm:text-5xl' : 'text-lg sm:text-2xl'
+            } ${hostAway ? 'text-[var(--status-warning)]' : ''}`}
           >
             {headline}
           </p>
@@ -163,7 +189,7 @@ export function ReceivePanel({ incoming, onOwnCopy }: ReceivePanelProps) {
                 <TransferReel
                   map={map}
                   tall
-                  seeking={phase === 'connecting'}
+                  seeking={phase === 'connecting' && !hostAway}
                   label={`${percent(have, offer.size)}% of the file received`}
                 />
               </div>
@@ -203,10 +229,12 @@ interface StreamReadoutProps {
 }
 
 export function StreamReadout({ incoming, playhead }: StreamReadoutProps) {
-  const { offer, phase, have, rate, map, connected, unreachable } = incoming;
+  const { offer, phase, have, rate, map, connected, peers, fromPeers } = incoming;
   const host = offer.fromName || 'the host';
   const done = phase === 'complete';
   const speed = formatRate(rate);
+  const away = incoming.host === 'away';
+  const others = peers === 1 ? '1 other viewer' : `${peers} other viewers`;
 
   return (
     <div className="mt-2.5">
@@ -218,16 +246,25 @@ export function StreamReadout({ incoming, playhead }: StreamReadoutProps) {
       <p className="mt-1.5 flex items-center justify-between gap-3 font-mono text-[10px] text-muted-foreground tabular-nums">
         <span className="truncate">
           {done ? (
-            'All of it is on this device now'
+            fromPeers > 0 ? (
+              `All of it is on this device now · ${percent(fromPeers, offer.size)}% came from other viewers`
+            ) : (
+              'All of it is on this device now'
+            )
           ) : connected ? (
             <>
               Arriving from <AppleEmojiText text={host} size={11} />
+              {peers > 0 && ` and ${others}`}
             </>
+          ) : away ? (
+            <span className="text-[var(--status-warning)]">
+              <AppleEmojiText text={host} size={11} /> disconnected - waiting for them
+              {peers > 0 ? `; ${others} still sending` : ''}
+            </span>
           ) : (
             <span className="text-[var(--status-warning)]">
-              {unreachable ? 'Lost the connection to ' : 'Reconnecting to '}
-              <AppleEmojiText text={host} size={11} />
-              {unreachable ? ' - still retrying' : '…'}
+              Reconnecting to <AppleEmojiText text={host} size={11} />…
+              {peers > 0 && ` (${others} still sending)`}
             </span>
           )}
         </span>
@@ -264,6 +301,10 @@ export function ShareStrip({ outgoing, playing }: ShareStripProps) {
   const ready = peers.filter((p) => p.ready || p.complete).length;
   const speed = formatRate(rate);
   const waiting = peers.length > 0 && ready < peers.length;
+  // What the viewers got from each other instead of from this machine.
+  const received = peers.reduce((sum, p) => sum + p.have, 0);
+  const shared = peers.reduce((sum, p) => sum + Math.min(p.fromPeers, p.have), 0);
+  const sharedPct = percent(shared, received);
 
   return (
     <div className="mt-2.5 rounded-lg border border-border bg-card">
@@ -287,7 +328,7 @@ export function ShareStrip({ outgoing, playing }: ShareStripProps) {
       {unreadable && (
         <p role="alert" className="px-3 pb-2 text-[11px] leading-snug text-[var(--status-error)]">
           This file can no longer be read from your disk, so nothing more can be sent. If it was
-          moved or its drive disconnected, use &ldquo;Change video&rdquo; and pick it again.
+          moved or its drive disconnected, use &ldquo;Remove video&rdquo; and pick it again.
         </p>
       )}
 
@@ -322,6 +363,22 @@ export function ShareStrip({ outgoing, playing }: ShareStripProps) {
             );
           })}
         </ul>
+      )}
+
+      {peers.length > 1 && (
+        <p className="px-3 py-2 border-t border-border text-[11px] leading-snug text-muted-foreground">
+          {sharedPct > 0 ? (
+            <>
+              <span className="font-semibold text-foreground">
+                {sharedPct}% of what viewers received came from each other
+              </span>{' '}
+              ({formatSize(shared)}) - your upload goes on new parts of the file, not on sending the
+              same part to everyone.
+            </>
+          ) : (
+            'Viewers share the parts they have with each other, so your upload is not split between them.'
+          )}
+        </p>
       )}
 
       {waiting && !playing && !unreadable && (

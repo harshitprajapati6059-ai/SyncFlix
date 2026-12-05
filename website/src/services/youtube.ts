@@ -111,6 +111,8 @@ export interface YTPlayer {
   cueVideoById(videoId: string, startSeconds?: number): void;
   getCurrentTime(): number;
   getDuration(): number;
+  /** Undocumented but long-stable; absent on some builds, so always optional-called. */
+  getVideoData?(): { title?: string; author?: string; video_id?: string };
   getPlayerState(): number;
   getPlaybackRate(): number;
   setPlaybackRate(rate: number): void;

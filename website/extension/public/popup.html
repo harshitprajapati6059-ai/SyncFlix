@@ -244,10 +244,50 @@
         text-align: center;
         letter-spacing: 0.04em;
       }
+      .foot kbd {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 9px;
+        color: var(--text);
+        border: 1px solid var(--line);
+        border-radius: 4px;
+        padding: 1px 4px;
+      }
+
+      /* ── Entrance ────────────────────────────────────── */
+      /* Each block rises in, one after the next. Held back until the first
+         state has been rendered (body.ready), so nothing animates in showing a
+         placeholder and then visibly changes. A block that is switched on
+         later - a row that was display:none - plays the same entrance then. */
+      .anim {
+        opacity: 0;
+      }
+      body.ready .anim {
+        animation: rise 320ms cubic-bezier(0.22, 1, 0.36, 1) both;
+        animation-delay: calc(var(--i, 0) * 50ms);
+      }
+      @keyframes rise {
+        from {
+          opacity: 0;
+          transform: translateY(7px);
+        }
+        to {
+          opacity: 1;
+          transform: none;
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        body.ready .anim {
+          animation: none;
+          opacity: 1;
+        }
+        .dot::after {
+          animation: none;
+        }
+      }
     </style>
   </head>
   <body>
-    <header class="head anim">
+    <header class="head anim" style="--i: 0">
       <div class="brand">
         <!-- Same mark as the website's SyncLogo component: two offset play
              triangles + sync arc. Keep the two in step. -->
@@ -268,15 +308,15 @@
       <span class="chip">v<span id="version">-</span></span>
     </header>
 
-    <section class="status-card anim" id="statusCard">
+    <section class="status-card anim" id="statusCard" style="--i: 1">
       <span class="dot"></span>
       <div>
         <div class="status-label" id="status">…</div>
-        <div class="status-sub">Platform&ensp;·&ensp;<span id="platform">-</span></div>
+        <div class="status-sub" id="statusSub">-</div>
       </div>
     </section>
 
-    <section class="chain anim">
+    <section class="chain anim" style="--i: 2">
       <div class="node">
         <span class="node-label">Room tab</span>
         <span class="node-value" id="roomTabs">-</span>
@@ -288,7 +328,7 @@
       </div>
     </section>
 
-    <div class="anim" id="approveRow" style="display: none">
+    <div class="anim" id="approveRow" style="--i: 3; display: none">
       <p class="approve-note">
         Not a known SyncFlix site. Allow it only if it is your own deployment or dev tunnel - an
         allowed site can control your video and see what you watch.
@@ -296,15 +336,15 @@
       <div id="approveList"></div>
     </div>
 
-    <div class="anim" id="sidebarRow" style="display: none">
+    <div class="anim" id="sidebarRow" style="--i: 3; display: none">
       <button class="open-btn" id="openSidebar" type="button">Open sidebar on this video</button>
     </div>
 
-    <div class="anim" id="openVideoRow" style="display: none">
+    <div class="anim" id="openVideoRow" style="--i: 4; display: none">
       <a class="open-btn ghost" id="openVideo" href="#">Open host’s video</a>
     </div>
 
-    <div class="foot anim">Controlled from your SyncFlix room</div>
+    <div class="foot anim" id="foot" style="--i: 5">Controlled from your SyncFlix room</div>
 
     <script src="popup.js"></script>
   </body>

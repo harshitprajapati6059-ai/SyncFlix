@@ -143,6 +143,11 @@ export interface ExtensionBridgeHandlers {
   onStateChange: (state: ExtensionState) => void;
   /** A local player action (or position report) arrived from the video tab. */
   onPlayerEvent: (event: SyncEventType, payload: Record<string, unknown>) => void;
+  /**
+   * The room was left from the docked sidebar. Only a tab that handed its room
+   * over has anything to do about it: it must not take the room back.
+   */
+  onRoomLeft?: () => void;
 }
 
 /**
@@ -217,6 +222,8 @@ export function connectExtensionBridge(handlers: ExtensionBridgeHandlers): () =>
         payload?: Record<string, unknown>;
       };
       if (syncEvent) handlers.onPlayerEvent(syncEvent, payload ?? {});
+    } else if (data.type === 'FORGET_ROOM') {
+      handlers.onRoomLeft?.();
     }
   };
 

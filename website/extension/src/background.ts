@@ -31,6 +31,7 @@ import {
   COMPANION_PORT,
   PLAYER_PORT,
   SIDEBAR_PORT,
+  TOGGLE_COMMAND,
   TRUSTED_SITE_ORIGINS,
   isSyncEnvelope,
   type CallHandoff,
@@ -62,7 +63,19 @@ function frameKey(port: chrome.runtime.Port): FrameKey {
   return `${port.sender?.tab?.id ?? -1}:${port.sender?.frameId ?? 0}`;
 }
 
-const bridgePorts = new Map<FrameKey, chrome.runtime.Port>(); // top-level room tabs
+const bridgePorts = new Map<FrameKey, chrome.runtime.Port>(); // top-level SyncFlix site tabs
+/**
+ * The bridge ports that are actually in a room - the ones that have told us
+ * which.
+ *
+ * The bridge runs on every page of the site, not just the room page, so a port
+ * on a SyncFlix origin proves only that some page of the site is open. Counting
+ * each of those as a room meant the landing page, left open in a tab, kept a
+ * room "open" for as long as it sat there: the launcher pill stayed on every
+ * streaming page long after the room tab had closed, and the popup reported a
+ * connected room tab that did not exist.
+ */
+const roomBridgePorts = new Set<chrome.runtime.Port>();
 const companionPorts = new Map<FrameKey, chrome.runtime.Port>(); // docked sidebar frames
 const sidebarPorts = new Map<number, chrome.runtime.Port>(); // tabId → sidebar host script
 const playerPorts = new Map<number, PlayerEntry>();
@@ -168,6 +181,10 @@ const ready: Promise<void> = Promise.all([
   })
   .catch(() => undefined);
 
+// A worker that restarted with no tabs left to reconnect must not keep showing
+// whatever badge the last one set.
+void ready.then(() => updateBadge());
+
 // ─── Trust ──────────────────────────────────────────────────────────────────
 
 function originOf(port: chrome.runtime.Port): string {
@@ -234,8 +251,7 @@ function setWatchMode(on: boolean, tabId: number | null = null): void {
 
 /** True while some room surface (room tab or docked panel) is open. */
 function roomSurfaceOpen(): boolean {
-  for (const port of bridgePorts.values()) if (isTrustedBridge(port)) return true;
-  return liveCompanionTabs().length > 0;
+  return roomBridgePorts.size > 0 || liveCompanionTabs().length > 0;
 }
 
 /** The room to offer, or null once nobody is in it here (see ROOM_OFFER_GRACE_MS). */
@@ -327,13 +343,26 @@ function setRoomInfo(next: RoomInfo): void {
   pushRoomInfoToSidebars();
 }
 
-/** The user left the room: stop offering it anywhere, and take the panel down. */
-function forgetRoom(): void {
+/**
+ * The user left the room: stop offering it anywhere, and take the panel down.
+ *
+ * `fromPanel` is set when the goodbye was said in the docked panel. A room tab
+ * that handed the room over is still open behind it, standing by to take the
+ * room back the moment the panel goes - which, after a deliberate Leave, walked
+ * the user straight back into the room they had just left. Those tabs are told
+ * it was a leave, so they can go home instead.
+ */
+function forgetRoom(fromPanel = false): void {
   roomInfo = null;
   void chrome.storage.local.remove([ROOM_INFO_KEY, ROOM_SEEN_KEY]);
   setWatchMode(false);
   const msg: PortMessage = { type: 'FORGET_ROOM' };
   sidebarPorts.forEach((port) => port.postMessage(msg));
+  if (fromPanel) {
+    bridgePorts.forEach((port) => {
+      if (isTrustedBridge(port)) port.postMessage(msg);
+    });
+  }
   broadcastState();
 }
 
@@ -349,16 +378,14 @@ function pushRoomInfoToSidebars(): void {
 
 function currentState(): ExtensionStatePayload {
   const active = activePlayerTab !== null ? playerPorts.get(activePlayerTab) : undefined;
-  let roomTabs = liveCompanionTabs().length;
-  bridgePorts.forEach((port) => {
-    if (isTrustedBridge(port)) roomTabs += 1;
-  });
+  const roomTabs = liveCompanionTabs().length + roomBridgePorts.size;
   return {
     status: active?.platform ? 'connected' : 'waiting',
     platform: active?.platform ?? null,
     version: chrome.runtime.getManifest().version,
     roomTabs,
     playerTabs: playerPorts.size,
+    roomCode: knownRoom()?.code ?? null,
     videoId: active?.videoId ?? null,
     videoUrl: active?.videoUrl ?? null,
     hostVideoUrl,
@@ -376,6 +403,7 @@ function blankState(needsApproval: boolean): ExtensionStatePayload {
     version: chrome.runtime.getManifest().version,
     roomTabs: 0,
     playerTabs: 0,
+    roomCode: null,
     videoId: null,
     videoUrl: null,
     hostVideoUrl: null,
@@ -396,8 +424,42 @@ function stateFor(port: chrome.runtime.Port): ExtensionStatePayload {
   return blankState(!isTrustedOrigin(originOf(port)));
 }
 
+// ─── Toolbar badge ──────────────────────────────────────────────────────────
+
+const BADGE_SYNCED = '#34d399';
+const BADGE_WAITING = '#facc15';
+/** Null until the first write, so a restarted worker always states its badge once. */
+let badgeShown: string | null = null;
+
+/**
+ * The state of the chain, readable from the toolbar without opening anything:
+ * "ON" while a room is driving a video, "..." while a room is open but has no
+ * video to drive yet, and nothing at all when no room is open here.
+ *
+ * Keyed off a room surface being open *right now*, not off the room still being
+ * on offer: every change to that is a port connecting or closing, so the badge
+ * can never be left showing a room that went away while the worker slept.
+ */
+function updateBadge(): void {
+  const active = activePlayerTab !== null ? playerPorts.get(activePlayerTab) : undefined;
+  const text = !roomSurfaceOpen() ? '' : active?.platform ? 'ON' : '...';
+  if (text === badgeShown) return;
+  badgeShown = text;
+  try {
+    void chrome.action.setBadgeText({ text });
+    if (text) {
+      void chrome.action.setBadgeBackgroundColor({
+        color: text === 'ON' ? BADGE_SYNCED : BADGE_WAITING,
+      });
+    }
+  } catch {
+    // No toolbar button to badge (the API is absent in some embedders).
+  }
+}
+
 /** Every page-side surface hears about state: room tabs and sidebar frames alike. */
 function broadcastState(): void {
+  updateBadge();
   bridgePorts.forEach((port) =>
     port.postMessage({ type: 'EXTENSION_STATE', payload: stateFor(port) } satisfies PortMessage)
   );
@@ -461,8 +523,11 @@ function pickSidebarTab(): number | null {
  * Focusing is not a nicety: the request usually comes from the room tab, and a
  * sidebar that opened in a background tab would look like nothing happened.
  */
-async function openSidebar(call?: CallHandoff): Promise<boolean> {
-  const tabId = pickSidebarTab();
+async function openSidebar(call?: CallHandoff, preferTab?: number): Promise<boolean> {
+  // The tab the request was made from wins when it can host the panel: asking
+  // for the sidebar while looking at a video means beside *that* video.
+  const tabId =
+    preferTab !== undefined && sidebarPorts.has(preferTab) ? preferTab : pickSidebarTab();
   const room = knownRoom();
   if (tabId === null || !room) return false;
 
@@ -495,6 +560,25 @@ function closeSidebars(): void {
   const msg: PortMessage = { type: 'CLOSE_SIDEBAR' };
   sidebarPorts.forEach((port) => port.postMessage(msg));
 }
+
+/**
+ * The keyboard shortcut. On the tab that holds the panel it slides it away and
+ * back - the call inside carries on either way; anywhere else it docks the
+ * room, exactly as the popup's button would.
+ */
+function toggleSidebar(tabId: number | undefined): void {
+  if (tabId !== undefined && liveCompanionTabs().includes(tabId)) {
+    sidebarPorts.get(tabId)?.postMessage({ type: 'TOGGLE_SIDEBAR' } satisfies PortMessage);
+    return;
+  }
+  void openSidebar(undefined, tabId);
+}
+
+// Optional chaining: `commands` only exists when the manifest declares one.
+chrome.commands?.onCommand.addListener((command, tab) => {
+  if (command !== TOGGLE_COMMAND) return;
+  void ready.then(() => toggleSidebar(tab?.id));
+});
 
 // Closing the docked tab is leaving watch mode, not navigating within it - left
 // on, the next Netflix tab opened today would pull the room into itself.
@@ -537,7 +621,12 @@ function onPagePortMessage(port: chrome.runtime.Port, msg: PortMessage): void {
     }
   } else if (msg.type === 'ROOM_INFO') {
     const info = parseRoomInfo(msg.payload, originOf(port));
-    if (info) setRoomInfo(info);
+    if (info) {
+      // Before setRoomInfo, which tells the streaming pages whether a room
+      // surface is open.
+      if (port.name === BRIDGE_PORT) roomBridgePorts.add(port);
+      setRoomInfo(info);
+    }
   } else if (msg.type === 'OPEN_SIDEBAR') {
     const call = msg.call
       ? { camera: msg.call.camera === true, mic: msg.call.mic === true }
@@ -546,7 +635,10 @@ function onPagePortMessage(port: chrome.runtime.Port, msg: PortMessage): void {
   } else if (msg.type === 'CLOSE_SIDEBAR') {
     closeSidebars();
   } else if (msg.type === 'FORGET_ROOM') {
-    forgetRoom();
+    // The tab that says so has left; it is about to navigate away, but is not
+    // a room surface from this moment either way.
+    roomBridgePorts.delete(port);
+    forgetRoom(port.name === COMPANION_PORT);
   }
 }
 
@@ -567,6 +659,8 @@ chrome.runtime.onConnect.addListener((port) => {
       if (port.name === BRIDGE_PORT && !isTrustedOrigin(origin) && port.sender?.frameId === 0) {
         pendingOrigins.add(origin);
       }
+      // A room tab opening is a room surface opening.
+      updateBadge();
       // A companion appearing (or leaving) is what tells the room tab to stand
       // down (or come back), so both edges have to be announced.
       if (port.name === COMPANION_PORT) {
@@ -583,9 +677,11 @@ chrome.runtime.onConnect.addListener((port) => {
 
     port.onDisconnect.addListener(() => {
       void ready.then(() => {
-        const wasSurface = isVetted(port);
+        const wasSurface =
+          port.name === BRIDGE_PORT ? roomBridgePorts.delete(port) : isLiveCompanion(port);
         if (registry.get(key) === port) registry.delete(key);
         if (port.name === BRIDGE_PORT) prunePending(origin);
+        updateBadge();
         // The room was open until just now: its offer runs from here.
         if (wasSurface) {
           // Written straight away: a worker woken later must count the grace
@@ -621,6 +717,20 @@ chrome.runtime.onConnect.addListener((port) => {
       // A companion in this tab may only now count as live.
       refreshActivePlayer();
       broadcastState();
+    });
+
+    // The panel's own close and leave arrive this way too, from the script that
+    // actually removes the frame. The room inside the frame says the same thing
+    // through its bridge, but it is being torn down as it speaks and its
+    // message does not always get out - and a close that never arrived left
+    // watch mode on, so the panel the user had just closed came back on the
+    // next page load.
+    port.onMessage.addListener((msg: PortMessage) => {
+      void ready.then(() => {
+        if (sidebarPorts.get(tabId) !== port) return;
+        if (msg.type === 'CLOSE_SIDEBAR') closeSidebars();
+        else if (msg.type === 'FORGET_ROOM') forgetRoom(true);
+      });
     });
 
     port.onDisconnect.addListener(() => {

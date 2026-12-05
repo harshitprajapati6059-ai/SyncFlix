@@ -6,7 +6,17 @@ import { useRoom } from '@/context/RoomContext';
 import { useIsTouchDevice } from '@/hooks/useMediaQuery';
 import { fetchLatestExtensionVersion, isOlderVersion } from '@/services/extensionBridge';
 
-export default function ExtensionPanel() {
+interface ExtensionPanelProps {
+  /**
+   * `bar` is the phone's status strip, pinned under the playback column.
+   * `notices` is the desktop form: the status itself lives in the room header
+   * there, so only what needs acting on is shown - and nothing at all when
+   * there is nothing to act on.
+   */
+  variant?: 'bar' | 'notices';
+}
+
+export default function ExtensionPanel({ variant = 'bar' }: ExtensionPanelProps) {
   const { extensionState } = useRoom();
   const isTouchDevice = useIsTouchDevice();
 
@@ -65,6 +75,43 @@ export default function ExtensionPanel() {
           bg: 'bg-muted/50 border-border',
         }
       : statusConfig?.[extensionState?.status];
+
+  if (variant === 'notices') {
+    const touchNote = isTouchDevice && extensionState?.status !== 'connected';
+    if (!outdated && !extensionState?.needsApproval && !touchNote) return null;
+    const notice =
+      'px-4 py-2.5 rounded-xl border text-[11px] leading-relaxed bg-[var(--status-warning-bg)] border-[var(--status-warning)]/20 text-[var(--status-warning)]';
+    return (
+      <div className="px-4 sm:px-5 pt-4 space-y-2">
+        {outdated && (
+          <p className={notice}>
+            Your extension (v{installedVersion}) is older than the current one (v{latestVersion}).{' '}
+            <a
+              href="/downloads/syncflix-extension.zip"
+              download
+              className="underline font-semibold"
+            >
+              Download the update
+            </a>
+            , unzip it over your old SyncFlix folder, click the reload icon on the SyncFlix card in
+            chrome://extensions, then refresh this tab and your video tab.
+          </p>
+        )}
+        {extensionState?.needsApproval && (
+          <p className={notice}>
+            Allow this site in the SyncFlix extension popup so it can sync your video.
+          </p>
+        )}
+        {touchNote && (
+          <p className="px-4 py-2.5 rounded-xl border border-border bg-card text-[11px] leading-relaxed text-muted-foreground">
+            Mobile browsers can’t run extensions. Open “Watch here” to play a YouTube link or a
+            video file from this device. For Netflix and Prime Video, join from a computer with the
+            extension installed.
+          </p>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div className="px-4 sm:px-5 pb-4 shrink-0">

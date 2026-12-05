@@ -11,6 +11,10 @@ import {
   MoreHorizontal,
   Copy,
   Check,
+  ChevronDown,
+  CheckCircle2,
+  Clock,
+  XCircle,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import SyncLogo from '@/components/ui/SyncLogo';
@@ -44,7 +48,9 @@ import { AppleEmojiText } from '@/components/AppleEmoji';
  */
 export default function RoomHeader() {
   const router = useRouter();
-  const { room, currentUser, connectionStatus, leaveRoom } = useRoom();
+  const { room, currentUser, connectionStatus, leaveRoom, extensionState } = useRoom();
+  const [helpOpen, setHelpOpen] = useState(false);
+  const helpBtn = useRef<HTMLButtonElement | null>(null);
   const isTouchDevice = useIsTouchDevice();
   const [showInstallHelp, setShowInstallHelp] = useState(false);
   const [showUsageHelp, setShowUsageHelp] = useState(false);
@@ -93,9 +99,41 @@ export default function RoomHeader() {
   const menuItemClass =
     'flex items-center gap-3 w-full px-3 py-3 rounded-lg text-sm text-left text-foreground hover:bg-muted transition-colors';
 
-  // Touch devices never get the extension controls, so everything they do get
-  // is inline from lg and the menu would have nothing left to offer there.
-  const menuHiddenFrom = isTouchDevice ? 'lg:hidden' : 'xl:hidden';
+  // From lg everything the menu holds is on the bar, or one click away in Help.
+  const menuHiddenFrom = 'lg:hidden';
+
+  // The extension's half of the status pill. A phone or tablet has no extension
+  // to report on - it is impossible there, not missing - so it gets no segment
+  // rather than a red one blaming the user for a platform limit.
+  const extension =
+    isTouchDevice && extensionState.status !== 'connected'
+      ? null
+      : {
+          connected: {
+            Icon: CheckCircle2,
+            label: 'Extension',
+            className: 'text-[var(--status-synced)]',
+            detail:
+              [
+                extensionState.platform,
+                extensionState.version ? `v${extensionState.version}` : null,
+              ]
+                .filter(Boolean)
+                .join(' · ') || null,
+          },
+          waiting: {
+            Icon: Clock,
+            label: 'Waiting for extension',
+            className: 'text-[var(--status-warning)]',
+            detail: null,
+          },
+          disconnected: {
+            Icon: XCircle,
+            label: 'Extension not detected',
+            className: 'text-[var(--status-error)]',
+            detail: null,
+          },
+        }[extensionState.status];
 
   return (
     <header className="pad-t-safe pad-x-safe border-b border-border bg-card shrink-0">
@@ -137,22 +175,46 @@ export default function RoomHeader() {
             <CopyButton value={room?.code ?? ''} label="room code" />
           </div>
 
+          {/* Getting someone else in is the one thing this bar is for besides
+              telling you where you are, so it is the one control on it that
+              looks like a button. */}
           <InviteButton
             url={inviteLink}
             code={room?.code ?? ''}
             size={13}
-            className="hidden md:inline-flex text-xs text-muted-foreground hover:text-foreground shrink-0"
+            className="hidden md:inline-flex shrink-0 border border-[var(--status-synced)]/20 bg-[var(--status-synced-bg)] text-xs !font-semibold !text-primary hover:brightness-125"
           >
-            <span className="hidden xl:inline">Copy invite link</span>
+            <span>Invite</span>
           </InviteButton>
         </div>
 
-        {/* Right: status + actions. Whatever has not arrived on the bar yet at
-            this width is in the overflow menu. */}
+        {/* Right: status, help, who you are, the way out. Whatever has not
+            arrived on the bar yet at this width is in the overflow menu. */}
         <div className="flex items-center gap-1 sm:gap-3 shrink-0">
-          <span className="hidden sm:inline-flex">
-            <ConnectionDot status={connectionStatus} showLabel />
-          </span>
+          {/* Both statuses in one place: the room's connection and, where an
+              extension is possible at all, the extension's. The second used to
+              be a strip pinned under the playback column, a screen away from
+              the first. */}
+          <div className="hidden sm:flex items-center rounded-full border border-border divide-x divide-border">
+            <span className="inline-flex px-3 py-1">
+              <ConnectionDot status={connectionStatus} showLabel />
+            </span>
+            {extension && (
+              <button
+                type="button"
+                onClick={() => setHelpOpen(true)}
+                title={`${extension.label}${extension.detail ? ` - ${extension.detail}` : ''}`}
+                className="hidden md:inline-flex items-center gap-1.5 px-3 py-1 rounded-r-full text-xs font-medium hover:bg-muted transition-colors"
+              >
+                <extension.Icon size={13} className={`shrink-0 ${extension.className}`} />
+                <span className={`lg:hidden ${extension.className}`}>Extension</span>
+                <span className={`hidden lg:inline ${extension.className}`}>{extension.label}</span>
+                {extension.detail && (
+                  <span className="hidden xl:inline text-muted-foreground">{extension.detail}</span>
+                )}
+              </button>
+            )}
+          </div>
           <span className="sm:hidden inline-flex px-1">
             <ConnectionDot status={connectionStatus} />
           </span>
@@ -165,40 +227,19 @@ export default function RoomHeader() {
             className="sm:hidden text-muted-foreground"
           />
 
-          {/* Both of these dead-end on a phone or tablet: the download is a Chrome
-              unpacked bundle and the walkthrough opens with chrome://extensions,
-              which no mobile browser can reach. Hidden there rather than offered
-              and then failing. */}
-          {!isTouchDevice && (
-            <>
-              <a
-                href="/downloads/syncflix-extension.zip"
-                download
-                className="hidden xl:inline-flex btn-ghost px-2.5 py-1.5 text-xs gap-1.5 text-muted-foreground hover:text-foreground"
-                title="Download the SyncFlix browser extension (load unpacked in chrome://extensions)"
-              >
-                <Download size={13} />
-                <span>Extension</span>
-              </a>
-
-              <button
-                onClick={() => setShowInstallHelp(true)}
-                className="hidden xl:inline-flex btn-ghost px-2.5 py-1.5 text-xs gap-1.5 text-muted-foreground hover:text-foreground"
-                title="How to install the extension"
-              >
-                <CircleHelp size={13} />
-                <span>How to install</span>
-              </button>
-            </>
-          )}
-
+          {/* One door for everything that explains rather than does: the
+              extension download, how to install it, how to use the room. They
+              were three separate buttons, and the row read as a list. */}
           <button
-            onClick={() => setShowUsageHelp(true)}
+            ref={helpBtn}
+            onClick={() => setHelpOpen((open) => !open)}
+            aria-haspopup="menu"
+            aria-expanded={helpOpen}
             className="hidden md:inline-flex btn-ghost px-2.5 py-1.5 text-xs gap-1.5 text-muted-foreground hover:text-foreground"
-            title="How to use SyncFlix"
           >
-            <BookOpen size={13} />
-            <span>How to use</span>
+            <CircleHelp size={13} />
+            <span>Help</span>
+            <ChevronDown size={12} />
           </button>
 
           {currentUser && (
@@ -317,6 +358,58 @@ export default function RoomHeader() {
         >
           <LogOut size={16} className="shrink-0" />
           Leave room
+        </button>
+      </AnchoredPopover>
+
+      <AnchoredPopover
+        anchorRef={helpBtn}
+        open={helpOpen}
+        onClose={() => setHelpOpen(false)}
+        align="end"
+        className="w-72 bg-card border border-border rounded-xl p-1.5 shadow-2xl"
+      >
+        {/* Both of these dead-end on a phone or tablet: the download is a
+            Chrome unpacked bundle and the walkthrough opens with
+            chrome://extensions, which no mobile browser can reach. Left out
+            there rather than offered and then failing. */}
+        {!isTouchDevice && (
+          <>
+            <a
+              href="/downloads/syncflix-extension.zip"
+              download
+              className={menuItemClass}
+              onClick={() => setHelpOpen(false)}
+            >
+              <Download size={16} className="text-muted-foreground shrink-0" />
+              <span>
+                Download extension
+                <span className="block text-[11px] text-muted-foreground">
+                  For Netflix, Prime Video and other sites
+                </span>
+              </span>
+            </a>
+            <button
+              className={menuItemClass}
+              onClick={() => {
+                setHelpOpen(false);
+                setShowInstallHelp(true);
+              }}
+            >
+              <CircleHelp size={16} className="text-muted-foreground shrink-0" />
+              How to install
+            </button>
+            <div className="h-px bg-border my-1.5" />
+          </>
+        )}
+        <button
+          className={menuItemClass}
+          onClick={() => {
+            setHelpOpen(false);
+            setShowUsageHelp(true);
+          }}
+        >
+          <BookOpen size={16} className="text-muted-foreground shrink-0" />
+          How to use SyncFlix
         </button>
       </AnchoredPopover>
 

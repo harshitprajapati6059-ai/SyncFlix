@@ -4,7 +4,7 @@ import React, { Suspense, useEffect, useRef, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { RoomProvider } from '@/context/RoomContext';
 import type { UserRole } from '@/types/room';
-import { getRoomEntry } from '@/utils/session';
+import { clearRoomSession, getRoomEntry } from '@/utils/session';
 import RoomHeader from './RoomHeader';
 import RoomLayout from './RoomLayout';
 import RoomConnecting, { RoomUnreachable } from './RoomConnecting';
@@ -15,9 +15,11 @@ import CallAudio from './CallAudio';
 import CallHotkeys from './CallHotkeys';
 import { useRoom } from '@/context/RoomContext';
 import { useExtensionSidebar } from '@/hooks/useExtensionSidebar';
+import { useKeyboardViewport } from '@/hooks/useKeyboardViewport';
 
 function RoomInner() {
   const { connectionStatus, room } = useRoom();
+  useKeyboardViewport();
 
   if (connectionStatus === 'connecting') {
     return <RoomConnecting />;
@@ -35,7 +37,7 @@ function RoomInner() {
     // audio so opening Users or Chat never silences the room, and the keyboard
     // so a shortcut still works from the tab you switched to.
     <VideoCallPiP>
-      <div className="flex flex-col h-screen supports-[height:100dvh]:h-dvh bg-background overflow-hidden">
+      <div className="app-viewport flex flex-col bg-background overflow-hidden">
         <RoomHeader />
         <RoomLayout />
       </div>
@@ -81,7 +83,18 @@ function RoomPageInner() {
   // Read from outside the provider on purpose: handing the room to the docked
   // sidebar means unmounting the provider entirely, which a flag living inside
   // it could never do. See useExtensionSidebar.
-  const { sidebarActive } = useExtensionSidebar();
+  const { sidebarActive, leftViaSidebar } = useExtensionSidebar();
+
+  // Left from the sidebar: this tab was standing by to take the room back when
+  // the panel closed, and doing that now would walk the user straight back
+  // into the room they just chose to leave. It goes home instead, and gives up
+  // its seat so Back does not quietly rejoin either - the same two things a
+  // Leave pressed in this tab does.
+  useEffect(() => {
+    if (!leftViaSidebar || !code) return;
+    clearRoomSession(code);
+    window.location.replace('/');
+  }, [leftViaSidebar, code]);
 
   // Recorded during render, deliberately. This render is the one that unmounts
   // the provider, and the provider's cleanup - which React runs straight after
@@ -109,7 +122,9 @@ function RoomPageInner() {
 
   if (!code || !entry) return <RoomConnecting />;
 
-  if (sidebarActive) return <RoomHandedOff code={code} />;
+  // Held on the handed-off screen until the navigation above lands, rather
+  // than mounting the room for the moment in between.
+  if (sidebarActive || leftViaSidebar) return <RoomHandedOff code={code} />;
 
   return (
     <RoomProvider roomCode={code} isHost={entry === 'host'} handoffRef={handoffRef}>

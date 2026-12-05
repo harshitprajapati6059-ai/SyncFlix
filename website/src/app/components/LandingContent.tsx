@@ -23,7 +23,10 @@ import gsap from 'gsap';
 import { ScrollTrigger } from 'gsap/ScrollTrigger';
 import { useGSAP } from '@gsap/react';
 import Lenis from 'lenis';
+import Link from 'next/link';
 import SyncLogo from '@/components/ui/SyncLogo';
+import SiteFooter from '@/components/marketing/SiteFooter';
+import { HOME_FAQS } from '@/content/nav';
 import ScrollStack, { ScrollStackItem } from '@/components/ScrollStack/ScrollStack';
 import SpecularButton from '@/components/SpecularButton/SpecularButton';
 import { useIsTouchDevice, useIsTouchDeviceResolved } from '@/hooks/useMediaQuery';
@@ -52,6 +55,15 @@ const NAV_LINKS = [
   { href: '#features', label: 'Features' },
   { href: '#how-it-works', label: 'How it works' },
   { href: '#extension', label: 'Extension' },
+  { href: '/guides', label: 'Guides' },
+  { href: '/faq', label: 'FAQ' },
+];
+
+// The three platform pages, linked by name from the section that names them.
+const PLATFORM_LINKS = [
+  { href: '/watch-together/netflix', label: 'Netflix' },
+  { href: '/watch-together/youtube', label: 'YouTube' },
+  { href: '/watch-together/prime-video', label: 'Prime Video' },
 ];
 
 // SpecularButton presets tuned to the theme: mint primary CTAs and a neutral
@@ -459,7 +471,7 @@ export default function LandingContent() {
             <span className="text-base font-semibold tracking-tight">SyncFlix</span>
           </div>
 
-          <div className="hidden sm:flex items-center gap-6 text-sm text-muted-foreground">
+          <div className="hidden md:flex items-center gap-6 text-sm text-muted-foreground">
             {NAV_LINKS.map(({ href, label }) => (
               <a
                 key={href}
@@ -477,7 +489,7 @@ export default function LandingContent() {
               <ArrowRight size={14} />
             </SpecularButton>
 
-            {/* Below sm the link row is hidden, so this is the only way to
+            {/* Below md the link row is hidden, so this is the only way to
                 reach the sections. 44px box keeps it a comfortable tap target. */}
             <button
               type="button"
@@ -485,7 +497,7 @@ export default function LandingContent() {
               aria-expanded={menuOpen}
               aria-controls="mobile-nav"
               aria-label={menuOpen ? 'Close menu' : 'Open menu'}
-              className="sm:hidden inline-flex items-center justify-center w-11 h-11 -mr-2 rounded-lg text-muted-foreground hover:text-foreground transition-colors duration-150"
+              className="md:hidden inline-flex items-center justify-center w-11 h-11 -mr-2 rounded-lg text-muted-foreground hover:text-foreground transition-colors duration-150"
             >
               {menuOpen ? <X size={20} /> : <Menu size={20} />}
             </button>
@@ -497,8 +509,8 @@ export default function LandingContent() {
             links added to the DOM later would never get them. */}
         <div
           id="mobile-nav"
-          className={`sm:hidden overflow-hidden border-t border-border/60 transition-[max-height] duration-200 ease-out ${
-            menuOpen ? 'max-h-60' : 'max-h-0 border-t-0'
+          className={`md:hidden overflow-hidden border-t border-border/60 transition-[max-height] duration-200 ease-out ${
+            menuOpen ? 'max-h-80' : 'max-h-0 border-t-0'
           }`}
         >
           <div className="flex flex-col px-6 py-2">
@@ -645,6 +657,13 @@ export default function LandingContent() {
                 Everything a watch party needs.
                 <span className="text-muted-foreground"> Nothing it doesn&apos;t.</span>
               </h2>
+              <Link
+                href="/features"
+                className="mt-4 inline-flex items-center gap-1.5 py-2 text-sm font-medium text-primary hover:underline underline-offset-4"
+              >
+                See every feature in detail
+                <ArrowRight size={14} />
+              </Link>
             </div>
 
             <ScrollStack
@@ -723,6 +742,19 @@ export default function LandingContent() {
                 Different cities, different time zones, same frame. Rooms run on realtime channels,
                 so a pause in Mumbai lands in New York at the same moment. Go on, give it a spin.
               </p>
+              <ul className="mt-6 flex flex-wrap gap-2">
+                {PLATFORM_LINKS.map(({ href, label }) => (
+                  <li key={href}>
+                    <Link
+                      href={href}
+                      className="inline-flex min-h-[40px] items-center gap-1.5 rounded-full border border-border bg-card px-4 text-sm text-foreground hover:border-primary/60 transition-colors duration-150"
+                    >
+                      Watch {label} together
+                      <ArrowRight size={13} className="text-muted-foreground" />
+                    </Link>
+                  </li>
+                ))}
+              </ul>
             </div>
             <div
               ref={globeSlotRef}
@@ -826,6 +858,44 @@ export default function LandingContent() {
           </div>
         </section>
 
+        {/* Questions. The same five are published as FAQPage data by app/page.tsx,
+            and structured data has to match what the page visibly says. */}
+        <section id="faq" className="px-6 py-20 sm:py-28 border-t border-border/60">
+          <div className="max-w-3xl mx-auto">
+            <div data-reveal className="mb-10">
+              <h2 className="text-3xl sm:text-4xl font-bold tracking-tight">
+                Questions, answered.
+              </h2>
+            </div>
+            <div data-reveal className="divide-y divide-border/60 border-y border-border/60">
+              {HOME_FAQS.map((faq) => (
+                <div key={faq.q} className="py-5">
+                  <h3 className="text-base sm:text-lg font-semibold">{faq.q}</h3>
+                  <p className="mt-2 text-sm sm:text-base text-secondary-foreground leading-relaxed">
+                    {faq.a}
+                  </p>
+                </div>
+              ))}
+            </div>
+            <div data-reveal className="mt-6 flex flex-wrap gap-x-6 gap-y-1 text-sm font-medium">
+              <Link
+                href="/faq"
+                className="inline-flex items-center gap-1.5 py-2 text-primary hover:underline underline-offset-4"
+              >
+                All questions
+                <ArrowRight size={14} />
+              </Link>
+              <Link
+                href="/how-it-works"
+                className="inline-flex items-center gap-1.5 py-2 text-primary hover:underline underline-offset-4"
+              >
+                How SyncFlix works
+                <ArrowRight size={14} />
+              </Link>
+            </div>
+          </div>
+        </section>
+
         {/* Final CTA */}
         <section className="px-6 py-20 sm:py-28 border-t border-border/60">
           <div data-reveal className="max-w-3xl mx-auto text-center">
@@ -845,20 +915,9 @@ export default function LandingContent() {
           </div>
         </section>
 
-        {/* Footer */}
-        <footer className="border-t border-border/60 px-6 py-8">
-          <div className="max-w-6xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-4">
-            <div className="flex items-center gap-2">
-              <SyncLogo size={20} />
-              <span className="text-sm font-medium text-muted-foreground">
-                SyncFlix. Minimal UI. Maximum Synchronization.
-              </span>
-            </div>
-            <span className="text-xs text-muted-foreground">
-              © {new Date().getFullYear()} SyncFlix
-            </span>
-          </div>
-        </footer>
+        {/* Footer - shared with every content page, and what links this page
+            to all of them. */}
+        <SiteFooter />
       </div>
     </div>
   );
