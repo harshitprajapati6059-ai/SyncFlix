@@ -35,7 +35,7 @@ export default function FaqPage() {
         <Breadcrumbs items={CRUMBS} />
 
         <header className="mt-6 sm:mt-8">
-          <h1 className="text-3xl sm:text-5xl font-bold tracking-tight leading-[1.12] text-balance">
+          <h1 className="font-display font-normal text-4xl sm:text-[56px] tracking-[-0.015em] leading-[1.04] text-balance">
             Frequently asked questions
           </h1>
           <p className="mt-4 text-xs text-secondary-foreground">
@@ -64,7 +64,7 @@ export default function FaqPage() {
             <section key={group.id} aria-labelledby={group.id}>
               <h2
                 id={group.id}
-                className="scroll-mt-24 text-2xl sm:text-3xl font-bold tracking-tight text-foreground"
+                className="scroll-mt-24 font-display font-normal text-[28px] sm:text-[34px] leading-[1.1] tracking-[-0.01em] text-foreground"
               >
                 {group.title}
               </h2>

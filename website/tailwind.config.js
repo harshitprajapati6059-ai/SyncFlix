@@ -43,6 +43,7 @@ module.exports = {
         '3xl': 'calc(var(--radius) + 8px)',
       },
       fontFamily: {
+        display: ['var(--font-display)', 'serif'],
         sans: ['var(--font-sans)', 'sans-serif'],
         mono: ['var(--font-mono)', 'monospace'],
       },

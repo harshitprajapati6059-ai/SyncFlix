@@ -40,7 +40,7 @@ export default function CollectionIndexView({ id }: { id: CollectionId }) {
         <Breadcrumbs items={crumbs} />
 
         <header className="mt-6 sm:mt-8 max-w-2xl">
-          <h1 className="text-3xl sm:text-5xl font-bold tracking-tight leading-[1.12] text-balance">
+          <h1 className="font-display font-normal text-4xl sm:text-[56px] tracking-[-0.015em] leading-[1.04] text-balance">
             {collection.h1}
           </h1>
           <p className="mt-5 text-base sm:text-lg leading-relaxed text-secondary-foreground">

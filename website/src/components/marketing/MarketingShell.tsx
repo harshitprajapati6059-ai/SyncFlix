@@ -57,7 +57,7 @@ export function Breadcrumbs({ items }: { items: Crumb[] }) {
 export function CtaBand() {
   return (
     <section className="card p-6 sm:p-10 text-center">
-      <h2 className="text-2xl sm:text-3xl font-bold tracking-tight text-balance">
+      <h2 className="font-display font-normal text-[28px] sm:text-[34px] leading-[1.1] tracking-[-0.01em] text-balance">
         Ready to press play together?
       </h2>
       <p className="mt-3 text-sm sm:text-base text-secondary-foreground">
@@ -109,7 +109,10 @@ export function RelatedLinks({ paths }: { paths: string[] }) {
   if (cards.length === 0) return null;
   return (
     <section aria-labelledby="related-heading">
-      <h2 id="related-heading" className="text-xl sm:text-2xl font-bold tracking-tight mb-5">
+      <h2
+        id="related-heading"
+        className="font-display font-normal text-2xl sm:text-[28px] tracking-[-0.01em] mb-5"
+      >
         Keep reading
       </h2>
       <CardGrid cards={cards} />

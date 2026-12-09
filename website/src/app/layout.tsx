@@ -1,23 +1,9 @@
 import React from 'react';
 import type { Metadata, Viewport } from 'next';
-import { Geist, Geist_Mono } from 'next/font/google';
 import { Toaster } from 'sonner';
 import '../styles/tailwind.css';
 import { OG_IMAGE, SITE_DESCRIPTION, SITE_NAME, SITE_TAGLINE, SITE_URL } from '@/lib/seo/site';
-
-const geistSans = Geist({
-  subsets: ['latin'],
-  weight: ['400', '500', '600', '700'],
-  variable: '--font-geist-sans',
-  display: 'swap',
-});
-
-const geistMono = Geist_Mono({
-  subsets: ['latin'],
-  weight: ['400', '500', '600', '700'],
-  variable: '--font-geist-mono',
-  display: 'swap',
-});
+import { fontDisplay, fontMono, fontSans } from './fonts';
 
 export const viewport: Viewport = {
   width: 'device-width',
@@ -94,11 +80,11 @@ export default function RootLayout({
   return (
     <html
       lang="en"
-      className={`${geistSans.variable} ${geistMono.variable} dark`}
+      className={`${fontDisplay.variable} ${fontSans.variable} ${fontMono.variable} dark`}
       suppressHydrationWarning
     >
       <head></head>
-      <body className={geistSans.className} suppressHydrationWarning>
+      <body className="font-sans" suppressHydrationWarning>
         {children}
         {/* Mirrors document.hidden onto <html> so CSS can pause looping
             animations in a background tab - see .pulse-dot. A plain script

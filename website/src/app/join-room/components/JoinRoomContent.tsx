@@ -166,7 +166,9 @@ export default function JoinRoomContent() {
         {/* Form card */}
         <div className="w-full card p-6 space-y-5">
           <div>
-            <h1 className="text-lg font-semibold text-foreground mb-1">Join a room</h1>
+            <h1 className="font-display text-[28px] leading-tight font-normal text-foreground mb-1">
+              Join a room
+            </h1>
             <p className="text-xs text-muted-foreground">
               {invitedCode
                 ? "You've been invited - pick a display name and you're in."

@@ -22,11 +22,11 @@ export default function NotFound() {
       <div className="text-center max-w-md">
         <div className="flex justify-center mb-6">
           <div className="relative">
-            <h1 className="text-9xl font-bold text-primary opacity-20">404</h1>
+            <h1 className="font-display text-9xl font-normal text-primary opacity-20">404</h1>
           </div>
         </div>
 
-        <h2 className="text-2xl font-medium text-onBackground mb-2">Page Not Found</h2>
+        <h2 className="font-display text-3xl font-normal text-onBackground mb-2">Page Not Found</h2>
         <p className="text-onBackground/70 mb-8">
           The page you&apos;re looking for doesn&apos;t exist. Let&apos;s get you back!
         </p>

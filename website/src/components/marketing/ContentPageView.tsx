@@ -207,7 +207,7 @@ function PageLayout({
         <Breadcrumbs items={crumbs} />
 
         <header className="mt-6 sm:mt-8">
-          <h1 className="text-3xl sm:text-5xl font-bold tracking-tight leading-[1.12] text-balance">
+          <h1 className="font-display font-normal text-4xl sm:text-[56px] tracking-[-0.015em] leading-[1.04] text-balance">
             {page.h1}
           </h1>
           <p className="mt-4 text-xs text-secondary-foreground">
@@ -265,7 +265,7 @@ function PageLayout({
             <section key={section.heading} aria-labelledby={headingId(section.heading)}>
               <h2
                 id={headingId(section.heading)}
-                className="scroll-mt-24 text-2xl sm:text-3xl font-bold tracking-tight text-foreground text-balance"
+                className="scroll-mt-24 font-display font-normal text-[28px] sm:text-[34px] leading-[1.1] tracking-[-0.01em] text-foreground text-balance"
               >
                 {section.heading}
               </h2>
@@ -281,7 +281,7 @@ function PageLayout({
             <section aria-labelledby="faq">
               <h2
                 id="faq"
-                className="scroll-mt-24 text-2xl sm:text-3xl font-bold tracking-tight text-foreground"
+                className="scroll-mt-24 font-display font-normal text-[28px] sm:text-[34px] leading-[1.1] tracking-[-0.01em] text-foreground"
               >
                 Frequently asked questions
               </h2>

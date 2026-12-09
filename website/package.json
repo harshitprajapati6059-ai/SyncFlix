@@ -24,7 +24,6 @@
     "@supabase/supabase-js": "^2.110.1",
     "@tailwindcss/forms": "^0.5.10",
     "@tailwindcss/typography": "^0.5.16",
-    "d3-geo": "^3.1.1",
     "emoji-datasource-apple": "16.0.0",
     "emoji-picker-react": "^4.19.1",
     "emoji-regex": "^10.6.0",
@@ -35,17 +34,14 @@
     "ogl": "^1.0.11",
     "react": "19.0.3",
     "react-dom": "19.0.3",
-    "sonner": "^1.7.4",
-    "three": "^0.185.1"
+    "sonner": "^1.7.4"
   },
   "devDependencies": {
     "@eslint/eslintrc": "^3",
     "@netlify/plugin-nextjs": "^5.11.1",
-    "@types/d3-geo": "^3.1.0",
     "@types/node": "^20",
     "@types/react": "19.0.3",
     "@types/react-dom": "19.0.3",
-    "@types/three": "^0.185.1",
     "@typescript-eslint/eslint-plugin": "^8.29.0",
     "@typescript-eslint/parser": "^8.29.0",
     "autoprefixer": "10.4.2",
